@@ -105,7 +105,7 @@ class VidomonOkruExtractor : ExtractorApi() {
 
                 val link = newExtractorLink(
                     name = label,
-                    source = source,
+                    source = name,
                     url = fullUrl,
                     type = linkType
                 ) {
