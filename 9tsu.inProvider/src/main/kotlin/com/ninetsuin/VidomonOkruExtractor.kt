@@ -7,6 +7,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
 class VidomonOkruExtractor : ExtractorApi() {
@@ -58,12 +60,13 @@ class VidomonOkruExtractor : ExtractorApi() {
         referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): List<ExtractorLink>? {
+    ) {
         val normalizedUrl = normalizeOkRuUrl(url)
-        val extractedLinks = mutableListOf<ExtractorLink>()
 
         try {
             val payload = JSONObject().put("url", normalizedUrl).toString()
+            val requestBody = payload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+
             val response = app.post(
                 extractEndpoint,
                 headers = mapOf(
@@ -73,17 +76,14 @@ class VidomonOkruExtractor : ExtractorApi() {
                     "Origin" to mainUrl,
                     "Referer" to "$mainUrl/"
                 ),
-                requestBody = okhttp3.RequestBody.create(
-                    okhttp3.MediaType.parse("application/json; charset=utf-8"),
-                    payload
-                )
+                requestBody = requestBody
             )
 
             val body = response.text.trim()
-            if (body.isBlank() || !body.startsWith("{")) return null
+            if (body.isBlank() || !body.startsWith("{")) return
 
             val json = JSONObject(body)
-            val formats = json.optJSONArray("formats") ?: return null
+            val formats = json.optJSONArray("formats") ?: return
 
             for (i in 0 until formats.length()) {
                 val item = formats.optJSONObject(i) ?: continue
@@ -113,13 +113,10 @@ class VidomonOkruExtractor : ExtractorApi() {
                     this.quality = qualityValue
                 }
 
-                extractedLinks.add(link)
                 callback.invoke(link)
             }
         } catch (e: Exception) {
             e.printStackTrace()
         }
-
-        return extractedLinks.ifEmpty { null }
     }
 }
