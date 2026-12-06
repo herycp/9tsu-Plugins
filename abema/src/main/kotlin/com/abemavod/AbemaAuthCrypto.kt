@@ -1,4 +1,4 @@
-package com.example.abemavod
+package com.abemavod
 
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.app
@@ -24,8 +24,8 @@ object AbemaAuthCrypto {
     )
 
     private val SECRET_KEY_BYTES: ByteArray =
-        ("v+Gjs=25Aw5erR!J8ZuvRrCx*rGswhB&qdHd_SYerEWdU&a?3DzN9BRbp5KwY4hEmcj5#fykMjJ=" +
-            "AuWz5GSMY-d@H7DMEh3M@9n2G552Us$$k9cD=3TxwWe86!x#Zyhe")
+        ("""v+Gjs=25Aw5erR!J8ZuvRrCx*rGswhB&qdHd_SYerEWdU&a?3DzN9BRbp5KwY4hEmcj5#fykMjJ=""" +
+            """AuWz5GSMY-d@H7DMEh3M@9n2G552Us$$k9cD=3TxwWe86!x#Zyhe""")
             .toByteArray(StandardCharsets.UTF_8)
 
     private val lock = Any()

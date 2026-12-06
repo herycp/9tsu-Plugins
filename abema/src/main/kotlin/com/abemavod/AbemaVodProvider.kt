@@ -1,7 +1,8 @@
-package com.example.abemavod
+package com.abemavod
 
 import android.util.Base64
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -33,7 +34,6 @@ class AbemaVodProvider : MainAPI() {
     private val apiBase = "https://api.abema.io"
     private val vodCdnBase = "https://vod-abematv.akamaized.net"
 
-    // Daftar series ID VOD (sesuaikan dengan daftar dari add-on Kodi)
     private val featuredSeriesIds = listOf(
         "90-1887",
         "193-132",
@@ -215,11 +215,10 @@ class AbemaVodProvider : MainAPI() {
             name = meta.title,
             url = "$mainUrl/video/title/${meta.id}",
             type = TvType.Anime,
-            comingSoon = false,
         ) {
             this.posterUrl = meta.posterUrl
             this.plot = meta.content
-            this.episodes = episodes
+            this.episodes = mutableMapOf(DubStatus.None to episodes)
             this.showStatus = ShowStatus.Completed
         }
     }
