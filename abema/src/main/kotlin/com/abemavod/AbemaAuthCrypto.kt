@@ -124,6 +124,9 @@ object AbemaAuthCrypto {
             url = "$API_BASE/v1/users",
             headers = mapOf(
                 "Content-Type" to "application/json",
+                "Accept" to "application/json",
+                "Origin" to "https://abema.tv",
+                "Referer" to "https://abema.tv/",
                 "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             ),
             json = mapOf(
@@ -143,6 +146,11 @@ object AbemaAuthCrypto {
             mediaTokenFetchedAtMs = 0L
         }
         return token
+    }
+
+    suspend fun getUserBearerHeader(forceNew: Boolean = false): String? {
+        val token = runCatching { ensureUserToken(forceNew = forceNew) }.getOrNull() ?: return null
+        return "bearer $token"
     }
 
     suspend fun getMediaToken(invalidate: Boolean = false): String {
@@ -171,6 +179,9 @@ object AbemaAuthCrypto {
             ),
             headers = mapOf(
                 "Authorization" to "bearer $uToken",
+                "Accept" to "application/json",
+                "Origin" to "https://abema.tv",
+                "Referer" to "https://abema.tv/",
                 "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             ),
             timeout = 20,
@@ -184,6 +195,11 @@ object AbemaAuthCrypto {
             mediaTokenFetchedAtMs = System.currentTimeMillis()
         }
         return token
+    }
+
+    suspend fun getMediaBearerHeader(invalidate: Boolean = false): String? {
+        val token = runCatching { getMediaToken(invalidate = invalidate) }.getOrNull() ?: return null
+        return "bearer $token"
     }
 
     private fun decodeBase58(input: String): BigInteger {
@@ -225,6 +241,9 @@ object AbemaAuthCrypto {
             params = mapOf("t" to mToken),
             headers = mapOf(
                 "Content-Type" to "application/json",
+                "Accept" to "application/json",
+                "Origin" to "https://abema.tv",
+                "Referer" to "https://abema.tv/",
                 "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             ),
             json = mapOf(
