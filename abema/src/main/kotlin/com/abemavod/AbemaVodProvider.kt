@@ -1,6 +1,5 @@
 package com.abemavod
 
-import android.util.Base64
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.HomePageList
@@ -22,8 +21,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.net.URI
-import java.net.URLDecoder
-import java.net.URLEncoder
 
 class AbemaVodProvider : MainAPI() {
     override var mainUrl = "https://abema.tv"
@@ -42,123 +39,122 @@ class AbemaVodProvider : MainAPI() {
         "Referer" to "https://abema.tv/",
     )
 
-    private val extXKeyRegex = Regex("""#EXT-X-KEY:[^\n]*?URI="([^"]+)"[^\n]*""")
+    private data class ThumbComponent(
+        @JsonProperty("urlPrefix") val urlPrefix: String? = null,
+        @JsonProperty("filename") val filename: String? = null,
+        @JsonProperty("query") val query: String? = null,
+    ) {
+        fun toUrl(): String? {
+            val prefix = urlPrefix?.trim().orEmpty().trimEnd('/')
+            val file = filename?.trim().orEmpty().trimStart('/')
+            if (prefix.isEmpty() || file.isEmpty()) return null
+            val q = query?.trim().orEmpty().trimStart('?')
+            return if (q.isNotEmpty()) "$prefix/$file?$q" else "$prefix/$file"
+        }
+    }
 
-    private val fallbackTitlesBySeriesId = mapOf(
-        "90-1887" to "Series 90-1887",
-        "193-132" to "Series 193-132",
-        "25-1nzan-whrxe" to "Drama 25-1nzan-whrxe",
-        "26-2mzbynr-cph" to "Variety 26-2mzbynr-cph",
-    )
-
-    private val initialCategories = listOf(
-        "anime" to "Anime",
-        "drama" to "Drama",
-        "variety" to "Variety",
-        "news" to "News",
-    )
-
-    private val initialSeriesByCategory = mapOf(
-        "anime" to listOf("90-1887", "193-132"),
-        "drama" to listOf("25-1nzan-whrxe"),
-        "variety" to listOf("26-2mzbynr-cph"),
-        "news" to emptyList(),
-    )
-
-    private data class VodSeriesItem(
-        val seriesId: String,
-        val seriesTitle: String,
-        val genre: String,
-        val thumb: String?,
-        val fanart: String?,
-    )
-
-    private data class VodEpisodeItem(
-        val id: String,
-        val name: String,
-        val desc: String?,
-        val seasonNum: Int?,
-        val episodeNum: Int?,
-        val thumb: String?,
-    )
-
-    private data class SeriesApiResponse(
-        @JsonProperty("id") val id: String? = null,
-        @JsonProperty("title") val title: String? = null,
-        @JsonProperty("content") val content: String? = null,
-        @JsonProperty("version") val version: String? = null,
-    )
-
-    private data class EpisodeGroupDto(
+    private data class GenreItem(
         @JsonProperty("id") val id: String? = null,
         @JsonProperty("name") val name: String? = null,
     )
 
-    private data class SeasonDto(
+    private data class GenresResponse(
+        @JsonProperty("genres") val genres: List<GenreItem> = emptyList(),
+    )
+
+    private data class CardItem(
+        @JsonProperty("seriesId") val seriesId: String? = null,
+        @JsonProperty("title") val title: String? = null,
+        @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
+        @JsonProperty("thumbPortraitComponent") val thumbPortraitComponent: ThumbComponent? = null,
+    )
+
+    private data class FeatureCardsResponse(
+        @JsonProperty("cards") val cards: List<CardItem> = emptyList(),
+    )
+
+    private data class EpisodeGroupItem(
+        @JsonProperty("id") val id: String? = null,
+        @JsonProperty("name") val name: String? = null,
+    )
+
+    private data class SeasonItem(
         @JsonProperty("id") val id: String? = null,
         @JsonProperty("name") val name: String? = null,
         @JsonProperty("sequence") val sequence: Int? = null,
-        @JsonProperty("episodeGroups") val episodeGroups: List<EpisodeGroupDto> = emptyList(),
+        @JsonProperty("episodeGroups") val episodeGroups: List<EpisodeGroupItem> = emptyList(),
     )
 
-    private data class ProgramDto(
-        @JsonProperty("id") val id: String? = null,
-        @JsonProperty("episode") val episode: Int? = null,
+    private data class ContentListSeriesResponse(
+        @JsonProperty("title") val title: String? = null,
+        @JsonProperty("content") val content: String? = null,
+        @JsonProperty("seasons") val seasons: List<SeasonItem> = emptyList(),
+    )
+
+    private data class TermItem(
+        @JsonProperty("onDemandType") val onDemandType: Int? = null,
+    )
+
+    private data class EpisodeMetaItem(
         @JsonProperty("title") val title: String? = null,
         @JsonProperty("content") val content: String? = null,
     )
 
-    private data class SeriesProgramsResponse(
-        @JsonProperty("programs") val programs: List<ProgramDto> = emptyList(),
-        @JsonProperty("seasons") val seasons: List<SeasonDto> = emptyList(),
+    private data class VideoMetaItem(
+        @JsonProperty("terms") val terms: List<TermItem> = emptyList(),
     )
 
-    private suspend fun authorizedApiHeaders(forceNewToken: Boolean = false): Map<String, String> {
-        val bearer = AbemaAuthCrypto.getUserBearerHeader(forceNew = forceNewToken)
-        return if (!bearer.isNullOrBlank()) {
-            defaultHeaders + ("Authorization" to bearer)
+    private data class ProgramEntry(
+        @JsonProperty("id") val id: String? = null,
+        @JsonProperty("episode") val episode: EpisodeMetaItem? = null,
+        @JsonProperty("video") val video: VideoMetaItem? = null,
+        @JsonProperty("terms") val terms: List<TermItem> = emptyList(),
+        @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
+    )
+
+    private data class SeriesProgramsResponse(
+        @JsonProperty("programs") val programs: List<ProgramEntry> = emptyList(),
+    )
+
+    private data class EpisodeGroupContentsResponse(
+        @JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList(),
+    )
+
+    private suspend fun authorizedApiHeaders(): Map<String, String> {
+        val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
+        return if (!token.isNullOrBlank()) {
+            defaultHeaders + ("Authorization" to "Bearer $token")
         } else {
             defaultHeaders
         }
     }
 
-    private fun resolveSeriesTitle(seriesId: String, apiTitle: String?): String {
-        val cleanApi = apiTitle?.trim().orEmpty()
-        if (cleanApi.isNotEmpty()) return cleanApi
-        return fallbackTitlesBySeriesId[seriesId]?.takeIf { it.isNotBlank() } ?: seriesId
-    }
-
-    private suspend fun fetchSeriesItem(seriesId: String, genreLabel: String): VodSeriesItem {
-        val cleanId = seriesId.trim()
-        val headers = authorizedApiHeaders()
-        val meta = runCatching {
+    private suspend fun fetchGenreCards(genreId: String, headers: Map<String, String>, limit: Int = 20): List<CardItem> {
+        val resp = runCatching {
             app.get(
-                "$apiBase/v1/video/series/$cleanId",
+                "$apiBase/v1/video/featureGenres/$genreId/cards",
+                params = mapOf(
+                    "limit" to limit.toString(),
+                    "onlyFree" to "true",
+                ),
                 headers = headers,
-                timeout = 15,
-            ).parsedSafe<SeriesApiResponse>()
+                timeout = 20,
+            ).parsedSafe<FeatureCardsResponse>()
         }.getOrNull()
-
-        val resolvedId = meta?.id?.takeIf { it.isNotBlank() } ?: cleanId
-        val resolvedTitle = resolveSeriesTitle(cleanId, meta?.title)
-
-        return VodSeriesItem(
-            seriesId = resolvedId,
-            seriesTitle = resolvedTitle,
-            genre = genreLabel,
-            thumb = null,
-            fanart = null,
-        )
+        return resp?.cards.orEmpty()
     }
 
-    private fun VodSeriesItem.toSearchResponse(): SearchResponse {
-        val encodedGenre = URLEncoder.encode(genre, "UTF-8")
+    private fun CardItem.toSearchResponse(): SearchResponse? {
+        val sid = seriesId?.trim().orEmpty()
+        val cardTitle = title?.trim().orEmpty()
+        if (sid.isEmpty() || cardTitle.isEmpty()) return null
+        val poster = thumbComponent?.toUrl() ?: thumbPortraitComponent?.toUrl()
         return newMovieSearchResponse(
-            name = seriesTitle,
-            url = "$mainUrl/video/title/$seriesId?genre=$encodedGenre",
+            name = cardTitle,
+            url = "$mainUrl/video/title/$sid",
             type = TvType.TvSeries,
         ) {
-            this.posterUrl = thumb ?: fanart
+            this.posterUrl = poster
         }
     }
 
@@ -167,17 +163,33 @@ class AbemaVodProvider : MainAPI() {
             return newHomePageResponse(emptyList(), hasNext = false)
         }
 
-        val sections = mutableListOf<HomePageList>()
-        for ((catId, catName) in initialCategories) {
-            val seriesIds = initialSeriesByCategory[catId].orEmpty()
-            if (seriesIds.isEmpty()) continue
+        val headers = authorizedApiHeaders()
+        val genresResp = runCatching {
+            app.get(
+                "$apiBase/v1/video/genres",
+                params = mapOf(
+                    "subscriptionType" to "basic",
+                    "device" to "web",
+                    "genreStructured" to "true",
+                ),
+                headers = headers,
+                timeout = 20,
+            ).parsedSafe<GenresResponse>()
+        }.getOrNull()
 
-            val items = seriesIds.map { sid -> fetchSeriesItem(sid, catName).toSearchResponse() }
-            if (items.isNotEmpty()) {
+        val sections = mutableListOf<HomePageList>()
+        for (genre in genresResp?.genres.orEmpty()) {
+            val gid = genre.id?.trim().orEmpty()
+            val gname = genre.name?.trim().orEmpty()
+            if (gid.isEmpty() || gname.isEmpty()) continue
+
+            val cards = fetchGenreCards(gid, headers, limit = 20)
+            val searchItems = cards.mapNotNull { it.toSearchResponse() }
+            if (searchItems.isNotEmpty()) {
                 sections.add(
                     HomePageList(
-                        name = catName,
-                        list = items,
+                        name = gname,
+                        list = searchItems,
                         isHorizontalImages = false,
                     )
                 )
@@ -191,213 +203,179 @@ class AbemaVodProvider : MainAPI() {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return emptyList()
 
-        val allItems = mutableListOf<VodSeriesItem>()
-        for ((catId, catName) in initialCategories) {
-            for (sid in initialSeriesByCategory[catId].orEmpty()) {
-                allItems.add(fetchSeriesItem(sid, catName))
+        val headers = authorizedApiHeaders()
+        val genresResp = runCatching {
+            app.get(
+                "$apiBase/v1/video/genres",
+                params = mapOf(
+                    "subscriptionType" to "basic",
+                    "device" to "web",
+                    "genreStructured" to "true",
+                ),
+                headers = headers,
+                timeout = 20,
+            ).parsedSafe<GenresResponse>()
+        }.getOrNull()
+
+        val matches = mutableListOf<SearchResponse>()
+        for (genre in genresResp?.genres.orEmpty()) {
+            val gid = genre.id?.trim().orEmpty()
+            if (gid.isEmpty()) continue
+            for (card in fetchGenreCards(gid, headers, limit = 20)) {
+                val title = card.title?.trim().orEmpty()
+                val sid = card.seriesId?.trim().orEmpty()
+                if (title.lowercase().contains(q) || sid.lowercase().contains(q)) {
+                    card.toSearchResponse()?.let { matches.add(it) }
+                }
             }
         }
+        return matches.distinctBy { it.url }
+    }
 
-        return allItems
-            .distinctBy { it.seriesId }
-            .filter {
-                it.seriesTitle.lowercase().contains(q) || it.seriesId.lowercase().contains(q)
-            }
-            .map { it.toSearchResponse() }
+    private fun ProgramEntry.isFreeVod(): Boolean {
+        val termsList = if (video != null && video.terms.isNotEmpty()) video.terms else terms
+        return termsList.any { it.onDemandType == 3 }
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val uri = runCatching { URI(url) }.getOrNull()
-        val seriesId = (uri?.path ?: url)
-            .substringAfter("/video/title/")
+        val seriesId = url.substringAfter("/video/title/")
             .substringBefore("?")
             .substringBefore("/")
             .trim()
 
-        val genreFromQuery = uri?.rawQuery
-            ?.split("&")
-            ?.firstOrNull { it.startsWith("genre=") }
-            ?.substringAfter("genre=")
-            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
-            ?.takeIf { it.isNotBlank() }
-
         val headers = authorizedApiHeaders()
-        val seriesObj = runCatching {
-            app.get("$apiBase/v1/video/series/$seriesId", headers = headers, timeout = 15)
-                .parsedSafe<SeriesApiResponse>()
+        val seriesInfo = runCatching {
+            app.get(
+                "$apiBase/v1/contentlist/series/$seriesId",
+                params = mapOf("includes" to "liveEvent.slot"),
+                headers = headers,
+                timeout = 20,
+            ).parsedSafe<ContentListSeriesResponse>()
         }.getOrNull()
 
-        val seriesTitle = resolveSeriesTitle(seriesId, seriesObj?.title)
-        val seriesVersion = seriesObj?.version
+        val title = seriesInfo?.title?.takeIf { it.isNotBlank() } ?: seriesId
+        val episodes = mutableListOf<Episode>()
+        var epCounter = 1
 
-        val collectedEpisodes = mutableListOf<VodEpisodeItem>()
-        var offset = 0
-        val limit = 50
-        var detectedSeasons: List<SeasonDto> = emptyList()
+        val seasons = seriesInfo?.seasons.orEmpty()
+        if (seasons.isNotEmpty()) {
+            for (season in seasons) {
+                val sid = season.id?.trim().orEmpty()
+                if (sid.isEmpty()) continue
+                val seasonSeq = season.sequence ?: 1
+                val groups = season.episodeGroups.orEmpty()
 
-        while (true) {
-            val endpoint = buildString {
-                append("$apiBase/v1/video/series/$seriesId/programs")
-                append("?offset=$offset&order=seq&limit=$limit")
-                if (!seriesVersion.isNullOrBlank()) {
-                    append("&seriesVersion=$seriesVersion")
+                if (groups.isNotEmpty()) {
+                    for (grp in groups) {
+                        val gid = grp.id?.trim().orEmpty()
+                        if (gid.isEmpty()) continue
+                        val grpResp = runCatching {
+                            app.get(
+                                "$apiBase/v1/contentlist/episodeGroups/$gid/contents",
+                                params = mapOf(
+                                    "seasonId" to sid,
+                                    "limit" to "50",
+                                    "includes" to "liveEvent.slot",
+                                    "offset" to "0",
+                                ),
+                                headers = headers,
+                                timeout = 20,
+                            ).parsedSafe<EpisodeGroupContentsResponse>()
+                        }.getOrNull()
+
+                        for (entry in grpResp?.episodeGroupContents.orEmpty()) {
+                            if (!entry.isFreeVod()) continue
+                            val epId = entry.id?.trim().orEmpty()
+                            if (epId.isEmpty()) continue
+                            val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                            val groupPrefix = grp.name?.takeIf { it.isNotBlank() }
+                            val finalTitle = if (groupPrefix != null) "$groupPrefix - $epTitle" else epTitle
+                            episodes.add(
+                                newEpisode("$mainUrl/video/episode/$epId") {
+                                    this.name = finalTitle
+                                    this.season = seasonSeq
+                                    this.episode = epCounter
+                                    this.description = entry.episode?.content
+                                    this.posterUrl = entry.thumbComponent?.toUrl()
+                                }
+                            )
+                            epCounter++
+                        }
+                    }
+                } else {
+                    val progResp = runCatching {
+                        app.get(
+                            "$apiBase/v1/video/series/$seriesId/programs",
+                            params = mapOf(
+                                "seasonId" to sid,
+                                "limit" to "50",
+                                "order" to "seq",
+                                "offset" to "0",
+                            ),
+                            headers = headers,
+                            timeout = 20,
+                        ).parsedSafe<SeriesProgramsResponse>()
+                    }.getOrNull()
+
+                    for (entry in progResp?.programs.orEmpty()) {
+                        if (!entry.isFreeVod()) continue
+                        val epId = entry.id?.trim().orEmpty()
+                        if (epId.isEmpty()) continue
+                        val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                        episodes.add(
+                            newEpisode("$mainUrl/video/episode/$epId") {
+                                this.name = epTitle
+                                this.season = seasonSeq
+                                this.episode = epCounter
+                                this.description = entry.episode?.content
+                                this.posterUrl = entry.thumbComponent?.toUrl()
+                            }
+                        )
+                        epCounter++
+                    }
                 }
             }
-
-            val pageResp = runCatching {
-                app.get(endpoint, headers = headers, timeout = 15)
-                    .parsedSafe<SeriesProgramsResponse>()
+        } else {
+            val progResp = runCatching {
+                app.get(
+                    "$apiBase/v1/video/series/$seriesId/programs",
+                    params = mapOf(
+                        "limit" to "50",
+                        "order" to "seq",
+                        "offset" to "0",
+                    ),
+                    headers = headers,
+                    timeout = 20,
+                ).parsedSafe<SeriesProgramsResponse>()
             }.getOrNull()
 
-            if (pageResp != null && pageResp.seasons.isNotEmpty() && detectedSeasons.isEmpty()) {
-                detectedSeasons = pageResp.seasons
-            }
-
-            val batch = pageResp?.programs.orEmpty()
-            if (batch.isEmpty()) break
-
-            batch.forEachIndexed { idx, p ->
-                val epId = p.id?.trim().orEmpty()
-                if (epId.isNotEmpty()) {
-                    val epNum = p.episode ?: (offset + idx + 1)
-                    val groupLabel = detectedSeasons.firstOrNull()?.episodeGroups?.firstOrNull()?.name
-                    val rawEpTitle = p.title?.takeIf { it.isNotBlank() } ?: "Episode $epNum"
-                    val epTitle = if (!groupLabel.isNullOrBlank()) {
-                        "$groupLabel - $rawEpTitle"
-                    } else {
-                        rawEpTitle
+            for (entry in progResp?.programs.orEmpty()) {
+                if (!entry.isFreeVod()) continue
+                val epId = entry.id?.trim().orEmpty()
+                if (epId.isEmpty()) continue
+                val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                episodes.add(
+                    newEpisode("$mainUrl/video/episode/$epId") {
+                        this.name = epTitle
+                        this.season = 1
+                        this.episode = epCounter
+                        this.description = entry.episode?.content
+                        this.posterUrl = entry.thumbComponent?.toUrl()
                     }
-
-                    collectedEpisodes.add(
-                        VodEpisodeItem(
-                            id = epId,
-                            name = epTitle,
-                            desc = p.content,
-                            seasonNum = detectedSeasons.firstOrNull()?.sequence ?: 1,
-                            episodeNum = epNum,
-                            thumb = null,
-                        )
-                    )
-                }
-            }
-
-            if (batch.size < limit) break
-            offset += limit
-        }
-
-        val csEpisodes = collectedEpisodes.map { ep ->
-            newEpisode("$mainUrl/video/episode/${ep.id}") {
-                this.name = ep.name
-                this.season = ep.seasonNum
-                this.episode = ep.episodeNum
-                this.description = ep.desc
-                this.posterUrl = ep.thumb
+                )
+                epCounter++
             }
         }
 
         return newTvSeriesLoadResponse(
-            name = seriesTitle,
+            name = title,
             url = "$mainUrl/video/title/$seriesId",
             type = TvType.TvSeries,
-            episodes = csEpisodes,
+            episodes = episodes,
         ) {
-            this.posterUrl = null
-            this.backgroundPosterUrl = null
-            this.plot = seriesObj?.content
-            this.tags = listOfNotNull(genreFromQuery)
+            this.plot = seriesInfo?.content
             this.showStatus = ShowStatus.Completed
         }
-    }
-
-    private fun extractTicketFromKeyUri(keyUri: String): String? {
-        val clean = keyUri.trim()
-        if (clean.isEmpty()) return null
-        val parsed = runCatching { URI(clean) }.getOrNull()
-        if (parsed != null) {
-            if (!parsed.host.isNullOrBlank() && parsed.scheme == "abematv-license") {
-                return parsed.host
-            }
-            val pathSeg = parsed.path?.substringAfterLast("/")?.substringBefore("?")
-            if (!pathSeg.isNullOrBlank()) return pathSeg
-        }
-        return clean.substringAfterLast("/").substringBefore("?").takeIf { it.isNotBlank() }
-    }
-
-    private fun resolvePlaylistUrl(baseUrl: String, line: String): String {
-        val trimmed = line.trim()
-        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
-        return runCatching { URI(baseUrl).resolve(trimmed).toString() }.getOrDefault(trimmed)
-    }
-
-    private suspend fun resolveMediaPlaylist(
-        manifestUrl: String,
-        headers: Map<String, String>,
-    ): Pair<String, String> {
-        var currentUrl = manifestUrl
-        var currentBody = app.get(currentUrl, headers = headers, timeout = 20).text
-
-        if (currentBody.contains("#EXT-X-STREAM-INF")) {
-            val lines = currentBody.lineSequence().map { it.trim() }.toList()
-            for (i in lines.indices) {
-                if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
-                    val nextUri = lines.drop(i + 1).firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
-                    if (!nextUri.isNullOrBlank()) {
-                        currentUrl = resolvePlaylistUrl(currentUrl, nextUri)
-                        currentBody = app.get(currentUrl, headers = headers, timeout = 20).text
-                        break
-                    }
-                }
-            }
-        }
-        return currentUrl to currentBody
-    }
-
-    private suspend fun buildDecryptedHlsDataUri(
-        manifestUrl: String,
-        headers: Map<String, String>,
-    ): String? {
-        val (mediaUrl, mediaBody) = resolveMediaPlaylist(manifestUrl, headers)
-        if (!mediaBody.contains("#EXT-X-KEY")) return null
-
-        val keyCache = mutableMapOf<String, String>()
-        val rewrittenLines = mutableListOf<String>()
-
-        for (rawLine in mediaBody.lineSequence()) {
-            val trimmed = rawLine.trim()
-            if (trimmed.isEmpty()) {
-                rewrittenLines.add(rawLine)
-                continue
-            }
-
-            if (trimmed.startsWith("#EXT-X-KEY:")) {
-                val match = extXKeyRegex.find(trimmed)
-                val origKeyUri = match?.groupValues?.getOrNull(1)
-                val ticket = origKeyUri?.let { extractTicketFromKeyUri(it) }
-
-                if (!origKeyUri.isNullOrBlank() && !ticket.isNullOrBlank()) {
-                    val dataKeyUri = keyCache.getOrPut(ticket) {
-                        val rawKey16 = AbemaAuthCrypto.decryptLicenseKey(ticket)
-                        val b64Key = Base64.encodeToString(rawKey16, Base64.NO_WRAP)
-                        "data:application/octet-stream;base64,$b64Key"
-                    }
-                    rewrittenLines.add(trimmed.replace("URI=\"$origKeyUri\"", "URI=\"$dataKeyUri\""))
-                } else {
-                    rewrittenLines.add(rawLine)
-                }
-                continue
-            }
-
-            if (!trimmed.startsWith("#")) {
-                rewrittenLines.add(resolvePlaylistUrl(mediaUrl, trimmed))
-                continue
-            }
-
-            rewrittenLines.add(rawLine)
-        }
-
-        val rewrittenM3u8 = rewrittenLines.joinToString("\n") + "\n"
-        val b64Playlist = Base64.encodeToString(rewrittenM3u8.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        return "data:application/vnd.apple.mpegurl;base64,$b64Playlist"
     }
 
     override suspend fun loadLinks(
@@ -413,26 +391,17 @@ class AbemaVodProvider : MainAPI() {
         if (episodeId.isEmpty()) return false
 
         val playlistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
-        val mediaBearer = AbemaAuthCrypto.getMediaBearerHeader()
-        val requestHeaders = if (!mediaBearer.isNullOrBlank()) {
-            defaultHeaders + ("Authorization" to mediaBearer)
-        } else {
-            defaultHeaders
-        }
-
-        val playableUrl = runCatching {
-            buildDecryptedHlsDataUri(playlistUrl, requestHeaders)
-        }.getOrNull() ?: playlistUrl
+        val headers = authorizedApiHeaders()
 
         callback(
             newExtractorLink(
                 source = this.name,
                 name = "${this.name} HLS",
-                url = playableUrl,
+                url = playlistUrl,
                 type = ExtractorLinkType.M3U8,
             ) {
                 this.referer = "$mainUrl/"
-                this.headers = requestHeaders
+                this.headers = headers
                 this.quality = Qualities.Unknown.value
             }
         )
