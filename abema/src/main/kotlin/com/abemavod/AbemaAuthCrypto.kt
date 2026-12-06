@@ -120,32 +120,54 @@ object AbemaAuthCrypto {
         val newDeviceId = UUID.randomUUID().toString()
         val aks = generateAks(newDeviceId)
 
-        val resp = app.post(
-            url = "$API_BASE/v1/users",
-            headers = mapOf(
-                "Content-Type" to "application/json",
-                "Accept" to "application/json",
-                "Origin" to "https://abema.tv",
-                "Referer" to "https://abema.tv/",
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            ),
-            json = mapOf(
-                "deviceId" to newDeviceId,
-                "applicationKeySecret" to aks,
-            ),
-            timeout = 20,
-        ).parsedSafe<UserAuthResponse>()
+        println("AbemaCryptoDebug: Mengirim request ke /v1/users (DeviceID: $newDeviceId)")
+        
+        try {
+            val response = app.post(
+                url = "$API_BASE/v1/users",
+                headers = mapOf(
+                    "Content-Type" to "application/json",
+                    "Accept" to "application/json",
+                    "Origin" to "https://abema.tv",
+                    "Referer" to "https://abema.tv/",
+                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                ),
+                json = mapOf(
+                    "deviceId" to newDeviceId,
+                    "applicationKeySecret" to aks,
+                ),
+                timeout = 20,
+            )
+            
+            println("AbemaCryptoDebug: HTTP Status Code: ${response.code}")
+            
+            // Cetak body respons mentah ke Logcat
+            val rawBody = response.text
+            println("AbemaCryptoDebug: Response Body: $rawBody")
 
-        val token = resp?.token?.takeIf { it.isNotBlank() }
-            ?: throw IllegalStateException("Failed to obtain Abema user token")
+            if (response.code != 200) {
+                throw IllegalStateException("HTTP Error ${response.code}: $rawBody")
+            }
 
-        synchronized(lock) {
-            deviceId = newDeviceId
-            userToken = token
-            mediaToken = null
-            mediaTokenFetchedAtMs = 0L
+            // Parse secara manual dari rawBody string untuk menghindari isu parser
+            val parsed = com.fasterxml.jackson.databind.ObjectMapper().readValue(rawBody, UserAuthResponse::class.java)
+            val token = parsed.token?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Token kosong di response")
+
+            synchronized(lock) {
+                deviceId = newDeviceId
+                userToken = token
+                mediaToken = null
+                mediaTokenFetchedAtMs = 0L
+            }
+            println("AbemaCryptoDebug: Token berhasil disimpan!")
+            return token
+
+        } catch (e: Exception) {
+            println("AbemaCryptoDebug: [FATAL ERROR] ${e.message}")
+            e.printStackTrace()
+            throw IllegalStateException("Gagal total mendapatkan user token", e)
         }
-        return token
     }
 
     suspend fun getUserBearerHeader(forceNew: Boolean = false): String? {
