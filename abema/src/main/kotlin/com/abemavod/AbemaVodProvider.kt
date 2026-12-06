@@ -40,7 +40,7 @@ class AbemaVodProvider : MainAPI() {
     )
 
     // ------------------------------------------------------------------
-    // Data classes
+    // Data classes (Disesuaikan dengan JSON asli Abema)
     // ------------------------------------------------------------------
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -58,28 +58,22 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
-    // Data classes untuk Home (/v1/video/home)
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class HomeItem(
-        @JsonProperty("type") val type: String? = null,
-        @JsonProperty("seriesId") val seriesId: String? = null,
-        @JsonProperty("programId") val programId: String? = null,
-        @JsonProperty("title") val title: String? = null,
-        @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
+    private data class GenreItem(
+        @JsonProperty("id") val id: String? = null,
+        @JsonProperty("name") val name: String? = null,
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class HomeModule(
-        @JsonProperty("title") val title: String? = null,
-        @JsonProperty("items") val items: List<HomeItem> = emptyList(),
+    private data class GenresResponse(
+        @JsonProperty("genres") val genres: List<GenreItem> = emptyList(),
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class HomeResponse(
-        @JsonProperty("modules") val modules: List<HomeModule> = emptyList(),
+    private data class Paging(
+        @JsonProperty("next") val next: String? = null,
     )
 
-    // Data classes untuk Search
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class CardItem(
         @JsonProperty("seriesId") val seriesId: String? = null,
@@ -88,11 +82,12 @@ class AbemaVodProvider : MainAPI() {
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class SearchResponseData(
+    private data class FeatureCardsResponse(
         @JsonProperty("cards") val cards: List<CardItem> = emptyList(),
+        @JsonProperty("paging") val paging: Paging? = null,
     )
 
-    // Data classes untuk Load Detail
+    // --- Struktur JSON untuk Load Detail ---
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class EpisodeGroupItem(
         @JsonProperty("id") val id: String? = null,
@@ -102,7 +97,6 @@ class AbemaVodProvider : MainAPI() {
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class SeasonItem(
         @JsonProperty("id") val id: String? = null,
-        @JsonProperty("name") val name: String? = null,
         @JsonProperty("sequence") val sequence: Int? = null,
         @JsonProperty("episodeGroups") val episodeGroups: List<EpisodeGroupItem> = emptyList(),
     )
@@ -150,66 +144,132 @@ class AbemaVodProvider : MainAPI() {
     )
 
     // ------------------------------------------------------------------
-    // Helpers
+    // Helpers & DEBUGGING
     // ------------------------------------------------------------------
 
     private suspend fun authorizedApiHeaders(): Map<String, String> {
+        println("AbemaDebug: Meminta token otentikasi...")
         val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
-        return if (!token.isNullOrBlank()) {
-            defaultHeaders + ("Authorization" to "bearer $token")
-        } else {
-            defaultHeaders
+        if (token.isNullOrBlank()) {
+            println("AbemaDebug: [ERROR] GAGAL mendapatkan token Abema!")
+            return defaultHeaders
         }
+        println("AbemaDebug: Token berhasil didapatkan (Panjang: ${token.length})")
+        // PENTING: Gunakan "bearer" huruf kecil sesuai standar API Abema
+        return defaultHeaders + ("Authorization" to "bearer $token")
+    }
+
+    private suspend fun fetchGenreCards(
+        genreId: String,
+        headers: Map<String, String>,
+        limit: Int = 20
+    ): List<CardItem> {
+        val allCards = mutableListOf<CardItem>()
+        var next: String? = null
+        var finished = false
+
+        while (!finished && allCards.size < limit) {
+            val params = mutableMapOf(
+                "limit" to (limit - allCards.size).coerceAtLeast(1).toString(),
+                "onlyFree" to "true",
+                "device" to "web", // Wajib untuk endpoint cards
+            )
+            next?.let { params["next"] = it }
+
+            val resp = runCatching {
+                app.get(
+                    "$apiBase/v1/video/featureGenres/$genreId/cards",
+                    params = params,
+                    headers = headers,
+                    timeout = 20,
+                ).parsedSafe<FeatureCardsResponse>()
+            }.getOrNull()
+
+            val cards = resp?.cards.orEmpty()
+            if (cards.isEmpty()) {
+                finished = true
+            } else {
+                allCards.addAll(cards)
+                val n = resp?.paging?.next
+                if (n.isNullOrBlank() || n == next) {
+                    finished = true
+                } else {
+                    next = n
+                }
+            }
+        }
+        return allCards.take(limit)
     }
 
     // ------------------------------------------------------------------
-    // Home page (Menggunakan /v1/video/home)
+    // Home page (Menggunakan /v1/video/genres)
     // ------------------------------------------------------------------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
 
         val headers = authorizedApiHeaders()
-        val resp = runCatching {
+        val sections = mutableListOf<HomePageList>()
+
+        println("AbemaDebug: Mengambil daftar genre...")
+        val genresResp = runCatching {
             app.get(
-                "$apiBase/v1/video/home",
+                "$apiBase/v1/video/genres",
                 params = mapOf(
+                    "subscriptionType" to "basic",
                     "device" to "web",
-                    "appVersion" to "5.55.0",
-                    "subscriptionType" to "basic"
+                    "genreStructured" to "true"
                 ),
                 headers = headers,
                 timeout = 20,
-            ).parsedSafe<HomeResponse>()
+            ).parsedSafe<GenresResponse>()
         }.getOrNull()
 
-        val sections = mutableListOf<HomePageList>()
+        if (genresResp == null || genresResp.genres.isEmpty()) {
+            println("AbemaDebug: [ERROR] Gagal memuat genre atau genre kosong.")
+            return newHomePageResponse(emptyList(), hasNext = false)
+        }
 
-        for (module in resp?.modules.orEmpty()) {
-            val modTitle = module.title?.trim().orEmpty()
-            if (modTitle.isEmpty()) continue
+        println("AbemaDebug: Berhasil memuat ${genresResp.genres.size} genre. Memproses 5 genre pertama...")
+        
+        // Ambil 5 genre pertama untuk menghindari rate-limit
+        for (genre in genresResp.genres.take(5)) {
+            val gid = genre.id?.trim().orEmpty()
+            val gname = genre.name?.trim().orEmpty()
+            if (gid.isEmpty() || gname.isEmpty()) continue
 
-            val items = module.items.mapNotNull { item ->
-                // Abema Home berisi campuran Series dan Episode.
-                // Kita prioritaskan SeriesId agar bisa dibuka detailnya di load().
-                val sid = item.seriesId?.trim().orEmpty()
-                val t = item.title?.trim().orEmpty()
-                if (sid.isEmpty() || t.isEmpty()) return@mapNotNull null
-
+            println("AbemaDebug: Memproses genre '$gname' (ID: $gid)")
+            val cards = fetchGenreCards(gid, headers, limit = 20)
+            
+            val searchItems = cards.mapNotNull { card ->
+                val sid = card.seriesId?.trim().orEmpty()
+                val title = card.title?.trim().orEmpty()
+                if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
+                
                 newMovieSearchResponse(
-                    name = t,
+                    name = title,
                     url = "$mainUrl/video/title/$sid",
                     type = TvType.TvSeries,
                 ) {
-                    this.posterUrl = item.thumbComponent?.toUrl()
+                    this.posterUrl = card.thumbComponent?.toUrl()
                 }
             }
 
-            if (items.isNotEmpty()) {
-                sections.add(HomePageList(modTitle, items, isHorizontalImages = false))
+            if (searchItems.isNotEmpty()) {
+                println("AbemaDebug: Genre '$gname' menambahkan ${searchItems.size} item.")
+                sections.add(
+                    HomePageList(
+                        name = gname,
+                        list = searchItems,
+                        isHorizontalImages = false,
+                    )
+                )
+            } else {
+                println("AbemaDebug: [WARNING] Genre '$gname' tidak mengembalikan item.")
             }
         }
 
+        println("AbemaDebug: Selesai memproses HomePage. Total section: ${sections.size}")
         return newHomePageResponse(list = sections, hasNext = false)
     }
 
@@ -222,38 +282,32 @@ class AbemaVodProvider : MainAPI() {
         if (q.isEmpty()) return emptyList()
 
         val headers = authorizedApiHeaders()
+        println("AbemaDebug: Mencari judul: $q")
         
-        // Menggunakan endpoint search resmi Abema
         val resp = runCatching {
             app.get(
                 "$apiBase/v1/search",
-                params = mapOf(
-                    "q" to q,
-                    "device" to "web",
-                    "appVersion" to "5.55.0"
-                ),
+                params = mapOf("q" to q, "device" to "web", "appVersion" to "5.55.0"),
                 headers = headers,
                 timeout = 20,
-            ).parsedSafe<SearchResponseData>()
+            ).parsedSafe<FeatureCardsResponse>()
         }.getOrNull()
 
-        return resp?.cards.orEmpty().mapNotNull { card ->
+        val results = resp?.cards.orEmpty().mapNotNull { card ->
             val sid = card.seriesId?.trim().orEmpty()
-            val cardTitle = card.title?.trim().orEmpty()
-            if (sid.isEmpty() || cardTitle.isEmpty()) return@mapNotNull null
-            
-            newMovieSearchResponse(
-                name = cardTitle,
-                url = "$mainUrl/video/title/$sid",
-                type = TvType.TvSeries,
-            ) {
+            val title = card.title?.trim().orEmpty()
+            if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
+            newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) {
                 this.posterUrl = card.thumbComponent?.toUrl()
             }
         }.distinctBy { it.url }
+
+        println("AbemaDebug: Pencarian selesai. Ditemukan ${results.size} hasil.")
+        return results
     }
 
     // ------------------------------------------------------------------
-    // Load (series detail)
+    // Load (series detail) - (Tidak diubah)
     // ------------------------------------------------------------------
 
     private fun ProgramEntry.isFreeVod(): Boolean {
@@ -262,11 +316,7 @@ class AbemaVodProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val seriesId = url.substringAfter("/video/title/")
-            .substringBefore("?")
-            .substringBefore("/")
-            .trim()
-
+        val seriesId = url.substringAfter("/video/title/").substringBefore("?").substringBefore("/").trim()
         val headers = authorizedApiHeaders()
 
         val seriesInfo = runCatching {
@@ -297,14 +347,8 @@ class AbemaVodProvider : MainAPI() {
                         val grpResp = runCatching {
                             app.get(
                                 "$apiBase/v1/contentlist/episodeGroups/$gid/contents",
-                                params = mapOf(
-                                    "seasonId" to sid,
-                                    "limit" to "50",
-                                    "includes" to "liveEvent.slot",
-                                    "offset" to "0",
-                                ),
-                                headers = headers,
-                                timeout = 20,
+                                params = mapOf("seasonId" to sid, "limit" to "50", "includes" to "liveEvent.slot", "offset" to "0"),
+                                headers = headers, timeout = 20,
                             ).parsedSafe<EpisodeGroupContentsResponse>()
                         }.getOrNull()
 
@@ -312,20 +356,16 @@ class AbemaVodProvider : MainAPI() {
                             if (!entry.isFreeVod()) continue
                             val epId = entry.id?.trim().orEmpty()
                             if (epId.isEmpty()) continue
-                            val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() }
-                                ?: "Episode $epCounter"
+                            val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
                             val groupPrefix = grp.name?.takeIf { it.isNotBlank() }
-                            val finalTitle =
-                                if (groupPrefix != null) "$groupPrefix - $epTitle" else epTitle
-                            episodes.add(
-                                newEpisode("$mainUrl/video/episode/$epId") {
-                                    this.name = finalTitle
-                                    this.season = seasonSeq
-                                    this.episode = epCounter
-                                    this.description = entry.episode?.content
-                                    this.posterUrl = entry.thumbComponent?.toUrl()
-                                }
-                            )
+                            val finalTitle = if (groupPrefix != null) "$groupPrefix - $epTitle" else epTitle
+                            episodes.add(newEpisode("$mainUrl/video/episode/$epId") {
+                                this.name = finalTitle
+                                this.season = seasonSeq
+                                this.episode = epCounter
+                                this.description = entry.episode?.content
+                                this.posterUrl = entry.thumbComponent?.toUrl()
+                            })
                             epCounter++
                         }
                     }
@@ -333,14 +373,8 @@ class AbemaVodProvider : MainAPI() {
                     val progResp = runCatching {
                         app.get(
                             "$apiBase/v1/video/series/$seriesId/programs",
-                            params = mapOf(
-                                "seasonId" to sid,
-                                "limit" to "50",
-                                "order" to "seq",
-                                "offset" to "0",
-                            ),
-                            headers = headers,
-                            timeout = 20,
+                            params = mapOf("seasonId" to sid, "limit" to "50", "order" to "seq", "offset" to "0"),
+                            headers = headers, timeout = 20,
                         ).parsedSafe<SeriesProgramsResponse>()
                     }.getOrNull()
 
@@ -348,17 +382,14 @@ class AbemaVodProvider : MainAPI() {
                         if (!entry.isFreeVod()) continue
                         val epId = entry.id?.trim().orEmpty()
                         if (epId.isEmpty()) continue
-                        val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() }
-                            ?: "Episode $epCounter"
-                        episodes.add(
-                            newEpisode("$mainUrl/video/episode/$epId") {
-                                this.name = epTitle
-                                this.season = seasonSeq
-                                this.episode = epCounter
-                                this.description = entry.episode?.content
-                                this.posterUrl = entry.thumbComponent?.toUrl()
-                            }
-                        )
+                        val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                        episodes.add(newEpisode("$mainUrl/video/episode/$epId") {
+                            this.name = epTitle
+                            this.season = seasonSeq
+                            this.episode = epCounter
+                            this.description = entry.episode?.content
+                            this.posterUrl = entry.thumbComponent?.toUrl()
+                        })
                         epCounter++
                     }
                 }
@@ -367,13 +398,8 @@ class AbemaVodProvider : MainAPI() {
             val progResp = runCatching {
                 app.get(
                     "$apiBase/v1/video/series/$seriesId/programs",
-                    params = mapOf(
-                        "limit" to "50",
-                        "order" to "seq",
-                        "offset" to "0",
-                    ),
-                    headers = headers,
-                    timeout = 20,
+                    params = mapOf("limit" to "50", "order" to "seq", "offset" to "0"),
+                    headers = headers, timeout = 20,
                 ).parsedSafe<SeriesProgramsResponse>()
             }.getOrNull()
 
@@ -381,58 +407,35 @@ class AbemaVodProvider : MainAPI() {
                 if (!entry.isFreeVod()) continue
                 val epId = entry.id?.trim().orEmpty()
                 if (epId.isEmpty()) continue
-                val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() }
-                    ?: "Episode $epCounter"
-                episodes.add(
-                    newEpisode("$mainUrl/video/episode/$epId") {
-                        this.name = epTitle
-                        this.season = 1
-                        this.episode = epCounter
-                        this.description = entry.episode?.content
-                        this.posterUrl = entry.thumbComponent?.toUrl()
-                    }
-                )
+                val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                episodes.add(newEpisode("$mainUrl/video/episode/$epId") {
+                    this.name = epTitle
+                    this.season = 1
+                    this.episode = epCounter
+                    this.description = entry.episode?.content
+                    this.posterUrl = entry.thumbComponent?.toUrl()
+                })
                 epCounter++
             }
         }
 
-        return newTvSeriesLoadResponse(
-            name = title,
-            url = "$mainUrl/video/title/$seriesId",
-            type = TvType.TvSeries,
-            episodes = episodes,
-        ) {
+        return newTvSeriesLoadResponse(name = title, url = "$mainUrl/video/title/$seriesId", type = TvType.TvSeries, episodes = episodes) {
             this.plot = seriesInfo?.content
             this.showStatus = ShowStatus.Completed
         }
     }
 
-    // ------------------------------------------------------------------
-    // Load links
-    // ------------------------------------------------------------------
-
     override suspend fun loadLinks(
-        data: String,
-        isCasting: Boolean,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
+        data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val episodeId = data.substringAfter("/video/episode/")
-            .substringBefore("?")
-            .substringBefore("/")
-            .trim()
+        val episodeId = data.substringAfter("/video/episode/").substringBefore("?").substringBefore("/").trim()
         if (episodeId.isEmpty()) return false
 
         val playlistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
         val headers = authorizedApiHeaders()
 
         callback(
-            newExtractorLink(
-                source = this.name,
-                name = "${this.name} HLS",
-                url = playlistUrl,
-                type = ExtractorLinkType.M3U8,
-            ) {
+            newExtractorLink(source = this.name, name = "${this.name} HLS", url = playlistUrl, type = ExtractorLinkType.M3U8) {
                 this.referer = "$mainUrl/"
                 this.headers = headers
                 this.quality = Qualities.Unknown.value
