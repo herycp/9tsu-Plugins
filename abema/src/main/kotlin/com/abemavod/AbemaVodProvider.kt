@@ -1,5 +1,6 @@
 package com.abemavod
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.HomePageList
@@ -42,6 +43,7 @@ class AbemaVodProvider : MainAPI() {
     // Data classes
     // ------------------------------------------------------------------
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ThumbComponent(
         @JsonProperty("urlPrefix") val urlPrefix: String? = null,
         @JsonProperty("filename") val filename: String? = null,
@@ -56,37 +58,48 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
-    private data class GenreItem(
-        @JsonProperty("id") val id: String? = null,
-        @JsonProperty("name") val name: String? = null,
+    // Data classes untuk Home (/v1/video/home)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class HomeItem(
+        @JsonProperty("type") val type: String? = null,
+        @JsonProperty("seriesId") val seriesId: String? = null,
+        @JsonProperty("programId") val programId: String? = null,
+        @JsonProperty("title") val title: String? = null,
+        @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
     )
 
-    private data class GenresResponse(
-        @JsonProperty("genres") val genres: List<GenreItem> = emptyList(),
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class HomeModule(
+        @JsonProperty("title") val title: String? = null,
+        @JsonProperty("items") val items: List<HomeItem> = emptyList(),
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class HomeResponse(
+        @JsonProperty("modules") val modules: List<HomeModule> = emptyList(),
+    )
+
+    // Data classes untuk Search
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class CardItem(
         @JsonProperty("seriesId") val seriesId: String? = null,
         @JsonProperty("title") val title: String? = null,
         @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
-        @JsonProperty("thumbPortraitComponent") val thumbPortraitComponent: ThumbComponent? = null,
     )
 
-    // BARU: paging untuk paginasi
-    private data class Paging(
-        @JsonProperty("next") val next: String? = null,
-    )
-
-    private data class FeatureCardsResponse(
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class SearchResponseData(
         @JsonProperty("cards") val cards: List<CardItem> = emptyList(),
-        @JsonProperty("paging") val paging: Paging? = null,
     )
 
+    // Data classes untuk Load Detail
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class EpisodeGroupItem(
         @JsonProperty("id") val id: String? = null,
         @JsonProperty("name") val name: String? = null,
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class SeasonItem(
         @JsonProperty("id") val id: String? = null,
         @JsonProperty("name") val name: String? = null,
@@ -94,25 +107,30 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("episodeGroups") val episodeGroups: List<EpisodeGroupItem> = emptyList(),
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ContentListSeriesResponse(
         @JsonProperty("title") val title: String? = null,
         @JsonProperty("content") val content: String? = null,
         @JsonProperty("seasons") val seasons: List<SeasonItem> = emptyList(),
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class TermItem(
         @JsonProperty("onDemandType") val onDemandType: Int? = null,
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class EpisodeMetaItem(
         @JsonProperty("title") val title: String? = null,
         @JsonProperty("content") val content: String? = null,
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class VideoMetaItem(
         @JsonProperty("terms") val terms: List<TermItem> = emptyList(),
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ProgramEntry(
         @JsonProperty("id") val id: String? = null,
         @JsonProperty("episode") val episode: EpisodeMetaItem? = null,
@@ -121,10 +139,12 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class SeriesProgramsResponse(
         @JsonProperty("programs") val programs: List<ProgramEntry> = emptyList(),
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class EpisodeGroupContentsResponse(
         @JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList(),
     )
@@ -133,11 +153,6 @@ class AbemaVodProvider : MainAPI() {
     // Helpers
     // ------------------------------------------------------------------
 
-    /**
-     * PENTING: gunakan "bearer" huruf kecil agar konsisten dengan AbemaAuthCrypto
-     * dan implementasi yt-dlp / plugin.video.abema. API Abema bisa menolak
-     * format "Bearer" (huruf besar) dengan respons kosong / 403.
-     */
     private suspend fun authorizedApiHeaders(): Map<String, String> {
         val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
         return if (!token.isNullOrBlank()) {
@@ -147,125 +162,51 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
-    /**
-     * Ambil kartu-kartu sebuah genre dengan PAGINASI.
-     * Mengikuti pola `while not finish` pada plugin.video.abema
-     * (abema.py -> find_titles / featureGenres/cards).
-     */
-    private suspend fun fetchGenreCards(
-        genreId: String,
-        headers: Map<String, String>,
-        limit: Int = 40,
-    ): List<CardItem> {
-        val allCards = mutableListOf<CardItem>()
-        var next: String? = null
-        var finished = false
-
-        while (!finished && allCards.size < limit) {
-            val params = mutableMapOf(
-                "limit" to (limit - allCards.size).coerceAtLeast(1).toString(),
-                "onlyFree" to "true",
-            )
-            next?.let { params["next"] = it }
-
-            val resp = runCatching {
-                app.get(
-                    "$apiBase/v1/video/featureGenres/$genreId/cards",
-                    params = params,
-                    headers = headers,
-                    timeout = 20,
-                ).parsedSafe<FeatureCardsResponse>()
-            }.getOrNull()
-
-            val cards = resp?.cards.orEmpty()
-            if (cards.isEmpty()) {
-                finished = true
-            } else {
-                allCards.addAll(cards)
-                val n = resp?.paging?.next
-                if (n.isNullOrBlank() || n == next) {
-                    finished = true
-                } else {
-                    next = n
-                }
-            }
-        }
-
-        return allCards.take(limit)
-    }
-
-    private fun CardItem.toSearchResponse(): SearchResponse? {
-        val sid = seriesId?.trim().orEmpty()
-        val cardTitle = title?.trim().orEmpty()
-        if (sid.isEmpty() || cardTitle.isEmpty()) return null
-        val poster = thumbComponent?.toUrl() ?: thumbPortraitComponent?.toUrl()
-        return newMovieSearchResponse(
-            name = cardTitle,
-            url = "$mainUrl/video/title/$sid",
-            type = TvType.TvSeries,
-        ) {
-            this.posterUrl = poster
-        }
-    }
-
     // ------------------------------------------------------------------
-    // Home page
+    // Home page (Menggunakan /v1/video/home)
     // ------------------------------------------------------------------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        if (page > 1) {
-            return newHomePageResponse(emptyList(), hasNext = false)
-        }
+        if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
 
         val headers = authorizedApiHeaders()
-
-        val genresResp = runCatching {
+        val resp = runCatching {
             app.get(
-                "$apiBase/v1/video/genres",
+                "$apiBase/v1/video/home",
                 params = mapOf(
-                    "subscriptionType" to "basic",
                     "device" to "web",
-                    "genreStructured" to "true",
+                    "appVersion" to "5.55.0",
+                    "subscriptionType" to "basic"
                 ),
                 headers = headers,
                 timeout = 20,
-            ).parsedSafe<GenresResponse>()
+            ).parsedSafe<HomeResponse>()
         }.getOrNull()
 
         val sections = mutableListOf<HomePageList>()
 
-        // Jika tidak ada genre dari endpoint, minimal tampilkan satu seksi
-        // (beberapa region tidak mengembalikan genreStructured).
-        if (genresResp?.genres.isNullOrEmpty()) {
-            val fallbackCards = fetchGenreCards("all", headers, limit = 40)
-            val items = fallbackCards.mapNotNull { it.toSearchResponse() }
-            if (items.isNotEmpty()) {
-                sections.add(
-                    HomePageList(
-                        name = "Rekomendasi",
-                        list = items,
-                        isHorizontalImages = false,
-                    )
-                )
+        for (module in resp?.modules.orEmpty()) {
+            val modTitle = module.title?.trim().orEmpty()
+            if (modTitle.isEmpty()) continue
+
+            val items = module.items.mapNotNull { item ->
+                // Abema Home berisi campuran Series dan Episode.
+                // Kita prioritaskan SeriesId agar bisa dibuka detailnya di load().
+                val sid = item.seriesId?.trim().orEmpty()
+                val t = item.title?.trim().orEmpty()
+                if (sid.isEmpty() || t.isEmpty()) return@mapNotNull null
+
+                newMovieSearchResponse(
+                    name = t,
+                    url = "$mainUrl/video/title/$sid",
+                    type = TvType.TvSeries,
+                ) {
+                    this.posterUrl = item.thumbComponent?.toUrl()
+                }
             }
-            return newHomePageResponse(list = sections, hasNext = false)
-        }
 
-        for (genre in genresResp.genres) {
-            val gid = genre.id?.trim().orEmpty()
-            val gname = genre.name?.trim().orEmpty()
-            if (gid.isEmpty() || gname.isEmpty()) continue
-
-            val cards = fetchGenreCards(gid, headers, limit = 40)
-            val searchItems = cards.mapNotNull { it.toSearchResponse() }
-            if (searchItems.isNotEmpty()) {
-                sections.add(
-                    HomePageList(
-                        name = gname,
-                        list = searchItems,
-                        isHorizontalImages = false,
-                    )
-                )
+            if (items.isNotEmpty()) {
+                sections.add(HomePageList(modTitle, items, isHorizontalImages = false))
             }
         }
 
@@ -277,58 +218,38 @@ class AbemaVodProvider : MainAPI() {
     // ------------------------------------------------------------------
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val q = query.trim().lowercase()
+        val q = query.trim()
         if (q.isEmpty()) return emptyList()
 
         val headers = authorizedApiHeaders()
-
-        // Coba gunakan endpoint search resmi terlebih dahulu
-        // (mirip find_title pada plugin.video.abema).
-        val searchResp = runCatching {
+        
+        // Menggunakan endpoint search resmi Abema
+        val resp = runCatching {
             app.get(
                 "$apiBase/v1/search",
                 params = mapOf(
-                    "q" to query,
-                    "limit" to "50",
+                    "q" to q,
                     "device" to "web",
+                    "appVersion" to "5.55.0"
                 ),
                 headers = headers,
                 timeout = 20,
-            ).parsedSafe<FeatureCardsResponse>()
+            ).parsedSafe<SearchResponseData>()
         }.getOrNull()
 
-        val direct = searchResp?.cards.orEmpty().mapNotNull { it.toSearchResponse() }
-        if (direct.isNotEmpty()) {
-            return direct.distinctBy { it.url }
-        }
-
-        // Fallback: telusuri semua genre + paginasi
-        val genresResp = runCatching {
-            app.get(
-                "$apiBase/v1/video/genres",
-                params = mapOf(
-                    "subscriptionType" to "basic",
-                    "device" to "web",
-                    "genreStructured" to "true",
-                ),
-                headers = headers,
-                timeout = 20,
-            ).parsedSafe<GenresResponse>()
-        }.getOrNull()
-
-        val matches = mutableListOf<SearchResponse>()
-        for (genre in genresResp?.genres.orEmpty()) {
-            val gid = genre.id?.trim().orEmpty()
-            if (gid.isEmpty()) continue
-            for (card in fetchGenreCards(gid, headers, limit = 100)) {
-                val title = card.title?.trim().orEmpty()
-                val sid = card.seriesId?.trim().orEmpty()
-                if (title.lowercase().contains(q) || sid.lowercase().contains(q)) {
-                    card.toSearchResponse()?.let { matches.add(it) }
-                }
+        return resp?.cards.orEmpty().mapNotNull { card ->
+            val sid = card.seriesId?.trim().orEmpty()
+            val cardTitle = card.title?.trim().orEmpty()
+            if (sid.isEmpty() || cardTitle.isEmpty()) return@mapNotNull null
+            
+            newMovieSearchResponse(
+                name = cardTitle,
+                url = "$mainUrl/video/title/$sid",
+                type = TvType.TvSeries,
+            ) {
+                this.posterUrl = card.thumbComponent?.toUrl()
             }
-        }
-        return matches.distinctBy { it.url }
+        }.distinctBy { it.url }
     }
 
     // ------------------------------------------------------------------
