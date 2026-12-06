@@ -23,10 +23,10 @@ object AbemaAuthCrypto {
         "3AF0298C219469522A313570E8583005A642E73EDD58E3EA2FB7339D3DF1597E"
     )
 
-    private val SECRET_KEY_BYTES: ByteArray =
-        ("""v+Gjs=25Aw5erR!J8ZuvRrCx*rGswhB&qdHd_SYerEWdU&a?3DzN9BRbp5KwY4hEmcj5#fykMjJ=""" +
-            """AuWz5GSMY-d@H7DMEh3M@9n2G552Us$$k9cD=3TxwWe86!x#Zyhe""")
-            .toByteArray(StandardCharsets.UTF_8)
+    private val SECRET_KEY_BYTES: ByteArray = (
+        "v+Gjs=25Aw5erR!J8ZuvRrCx*rGswhB&qdHd_SYerEWdU&a?3DzN9BRbp5KwY4hEmcj5#fykMjJ=" +
+            "AuWz5GSMY-d@H7DMEh3M@9n2G552Us" + "\u0024\u0024" + "k9cD=3TxwWe86!x#Zyhe"
+        ).toByteArray(StandardCharsets.UTF_8)
 
     private val lock = Any()
     @Volatile private var deviceId: String? = null
