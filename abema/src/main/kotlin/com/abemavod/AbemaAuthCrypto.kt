@@ -120,7 +120,11 @@ object AbemaAuthCrypto {
         val newDeviceId = UUID.randomUUID().toString()
         val aks = generateAks(newDeviceId)
 
-        println("AbemaCryptoDebug: Mengirim request ke /v1/users (DeviceID: $newDeviceId)")
+        // Gunakan raw string JSON agar persis sama dengan Python
+        val jsonBody = "{\"deviceId\":\"$newDeviceId\",\"applicationKeySecret\":\"$aks\"}"
+        
+        println("AbemaCryptoDebug: Mengirim request ke /v1/users")
+        println("AbemaCryptoDebug: Payload: $jsonBody")
         
         try {
             val response = app.post(
@@ -130,18 +134,15 @@ object AbemaAuthCrypto {
                     "Accept" to "application/json",
                     "Origin" to "https://abema.tv",
                     "Referer" to "https://abema.tv/",
-                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    // User-Agent disamakan persis dengan skrip Python
+                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 ),
-                json = mapOf(
-                    "deviceId" to newDeviceId,
-                    "applicationKeySecret" to aks,
-                ),
+                data = jsonBody, // Gunakan data, bukan json=mapOf
                 timeout = 20,
             )
             
             println("AbemaCryptoDebug: HTTP Status Code: ${response.code}")
             
-            // Cetak body respons mentah ke Logcat
             val rawBody = response.text
             println("AbemaCryptoDebug: Response Body: $rawBody")
 
@@ -149,7 +150,6 @@ object AbemaAuthCrypto {
                 throw IllegalStateException("HTTP Error ${response.code}: $rawBody")
             }
 
-            // Parse secara manual dari rawBody string untuk menghindari isu parser
             val parsed = com.fasterxml.jackson.databind.ObjectMapper().readValue(rawBody, UserAuthResponse::class.java)
             val token = parsed.token?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Token kosong di response")
@@ -204,7 +204,7 @@ object AbemaAuthCrypto {
                 "Accept" to "application/json",
                 "Origin" to "https://abema.tv",
                 "Referer" to "https://abema.tv/",
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             ),
             timeout = 20,
         ).parsedSafe<MediaTokenResponse>()
@@ -266,7 +266,7 @@ object AbemaAuthCrypto {
                 "Accept" to "application/json",
                 "Origin" to "https://abema.tv",
                 "Referer" to "https://abema.tv/",
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             ),
             json = mapOf(
                 "kv" to "a",
