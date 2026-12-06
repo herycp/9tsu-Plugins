@@ -48,6 +48,8 @@ class AbemaVodProvider : MainAPI() {
     )
 
     private val extXKeyRegex = Regex("""#EXT-X-KEY:[^\n]*?URI="([^"]+)"[^\n]*""")
+    private val titleTagRegex = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val ogImageRegex = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     private data class SeriesMeta(
         val id: String,
@@ -88,6 +90,27 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
+    private suspend fun fetchWebFallbackMeta(seriesId: String): Pair<String?, String?> {
+        val html = runCatching {
+            app.get("$mainUrl/video/title/$seriesId", headers = defaultHeaders, timeout = 15).text
+        }.getOrNull() ?: return null to null
+
+        val rawTitle = titleTagRegex.find(html)?.groupValues?.getOrNull(1)
+            ?.replace("&amp;", "&")
+            ?.replace("&#39;", "'")
+            ?.replace("&quot;", "\"")
+            ?.replace("｜ ABEMA", "")
+            ?.replace("| ABEMA", "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+
+        val ogImg = ogImageRegex.find(html)?.groupValues?.getOrNull(1)
+            ?.trim()
+            ?.takeIf { it.startsWith("http") }
+
+        return rawTitle to ogImg
+    }
+
     private suspend fun fetchSeriesMeta(seriesId: String): SeriesMeta? {
         val cleanId = seriesId.trim()
         if (cleanId.isEmpty()) return null
@@ -98,13 +121,24 @@ class AbemaVodProvider : MainAPI() {
                 .parsedSafe<SeriesApiResponse>()
         }.getOrNull()
 
-        val title = apiObj?.title?.takeIf { it.isNotBlank() } ?: cleanId
+        val (webTitle, webPoster) = if (apiObj?.title.isNullOrBlank()) {
+            fetchWebFallbackMeta(cleanId)
+        } else {
+            null to null
+        }
+
+        val resolvedTitle = apiObj?.title?.takeIf { it.isNotBlank() }
+            ?: webTitle
+            ?: cleanId
+
+        val resolvedPoster = webPoster ?: buildPosterUrl(cleanId)
+
         return SeriesMeta(
             id = apiObj?.id?.takeIf { it.isNotBlank() } ?: cleanId,
-            title = title,
+            title = resolvedTitle,
             content = apiObj?.content,
             version = apiObj?.version,
-            posterUrl = buildPosterUrl(cleanId),
+            posterUrl = resolvedPoster,
         )
     }
 
