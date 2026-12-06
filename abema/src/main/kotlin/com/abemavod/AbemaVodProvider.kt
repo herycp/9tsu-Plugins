@@ -2,7 +2,6 @@ package com.abemavod
 
 import android.util.Base64
 import com.fasterxml.jackson.annotation.JsonProperty
-import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -14,10 +13,10 @@ import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream3.newAnimeLoadResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
@@ -29,17 +28,10 @@ class AbemaVodProvider : MainAPI() {
     override var name = "Abema VOD"
     override val hasMainPage = true
     override val hasQuickSearch = false
-    override val supportedTypes = setOf(TvType.Anime, TvType.TvSeries)
+    override val supportedTypes = setOf(TvType.TvSeries, TvType.Anime)
 
     private val apiBase = "https://api.abema.io"
     private val vodCdnBase = "https://vod-abematv.akamaized.net"
-
-    private val featuredSeriesIds = listOf(
-        "90-1887",
-        "193-132",
-        "25-1nzan-whrxe",
-        "26-2mzbynr-cph",
-    )
 
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -48,15 +40,26 @@ class AbemaVodProvider : MainAPI() {
     )
 
     private val extXKeyRegex = Regex("""#EXT-X-KEY:[^\n]*?URI="([^"]+)"[^\n]*""")
-    private val titleTagRegex = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val ogImageRegex = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
-    private data class SeriesMeta(
+    // Merepresentasikan struktur item dari list_videos(category):
+    // series, series_title, genre, thumb, fanart
+    private data class VodSeriesItem(
+        val seriesId: String,
+        val seriesTitle: String,
+        val genre: String,
+        val thumb: String?,
+        val fanart: String?,
+    )
+
+    // Merepresentasikan episode dari list_episodes(season, group) / list_series(series)
+    private data class VodEpisodeItem(
         val id: String,
-        val title: String,
-        val content: String?,
-        val version: String?,
-        val posterUrl: String?,
+        val name: String,
+        val desc: String?,
+        val seasonNum: Int?,
+        val episodeNum: Int?,
+        val groupName: String?,
+        val thumb: String?,
     )
 
     private data class SeriesApiResponse(
@@ -66,7 +69,19 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("version") val version: String? = null,
     )
 
-    private data class EpisodeItem(
+    private data class EpisodeGroupDto(
+        @JsonProperty("id") val id: String? = null,
+        @JsonProperty("name") val name: String? = null,
+    )
+
+    private data class SeasonDto(
+        @JsonProperty("id") val id: String? = null,
+        @JsonProperty("name") val name: String? = null,
+        @JsonProperty("sequence") val sequence: Int? = null,
+        @JsonProperty("episodeGroups") val episodeGroups: List<EpisodeGroupDto> = emptyList(),
+    )
+
+    private data class ProgramDto(
         @JsonProperty("id") val id: String? = null,
         @JsonProperty("episode") val episode: Int? = null,
         @JsonProperty("title") val title: String? = null,
@@ -74,12 +89,24 @@ class AbemaVodProvider : MainAPI() {
     )
 
     private data class SeriesProgramsResponse(
-        @JsonProperty("programs") val programs: List<EpisodeItem> = emptyList(),
+        @JsonProperty("programs") val programs: List<ProgramDto> = emptyList(),
+        @JsonProperty("seasons") val seasons: List<SeasonDto> = emptyList(),
     )
 
-    private fun buildPosterUrl(seriesId: String): String {
-        return "https://image.p-c2-x.abema-tv.com/image/series/$seriesId/thumb001.png"
-    }
+    // Seed daftar kategori & series awal; ganti/perluas sesuai sumber cache/daftar seri yang aktif
+    private val initialCategories = listOf(
+        "anime" to "Anime",
+        "drama" to "Drama",
+        "variety" to "Variety",
+        "news" to "News",
+    )
+
+    private val initialSeriesByCategory = mapOf(
+        "anime" to listOf("90-1887", "193-132"),
+        "drama" to listOf("25-1nzan-whrxe"),
+        "variety" to listOf("26-2mzbynr-cph"),
+        "news" to emptyList(),
+    )
 
     private suspend fun authorizedApiHeaders(): Map<String, String> {
         val userToken = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
@@ -90,65 +117,39 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
-    private suspend fun fetchWebFallbackMeta(seriesId: String): Pair<String?, String?> {
-        val html = runCatching {
-            app.get("$mainUrl/video/title/$seriesId", headers = defaultHeaders, timeout = 15).text
-        }.getOrNull() ?: return null to null
+    private fun buildThumbUrl(seriesId: String): String =
+        "https://image.p-c2-x.abema-tv.com/image/series/$seriesId/thumb001.png"
 
-        val rawTitle = titleTagRegex.find(html)?.groupValues?.getOrNull(1)
-            ?.replace("&amp;", "&")
-            ?.replace("&#39;", "'")
-            ?.replace("&quot;", "\"")
-            ?.replace("｜ ABEMA", "")
-            ?.replace("| ABEMA", "")
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
+    private fun buildFanartUrl(seriesId: String): String =
+        "https://image.p-c2-x.abema-tv.com/image/series/$seriesId/banner001.png"
 
-        val ogImg = ogImageRegex.find(html)?.groupValues?.getOrNull(1)
-            ?.trim()
-            ?.takeIf { it.startsWith("http") }
-
-        return rawTitle to ogImg
-    }
-
-    private suspend fun fetchSeriesMeta(seriesId: String): SeriesMeta? {
+    private suspend fun fetchSeriesItem(seriesId: String, genreLabel: String): VodSeriesItem {
         val cleanId = seriesId.trim()
-        if (cleanId.isEmpty()) return null
-
-        val headers = authorizedApiHeaders()
-        val apiObj = runCatching {
-            app.get("$apiBase/v1/video/series/$cleanId", headers = headers, timeout = 20)
-                .parsedSafe<SeriesApiResponse>()
+        val meta = runCatching {
+            app.get(
+                "$apiBase/v1/video/series/$cleanId",
+                headers = authorizedApiHeaders(),
+                timeout = 20,
+            ).parsedSafe<SeriesApiResponse>()
         }.getOrNull()
 
-        val (webTitle, webPoster) = if (apiObj?.title.isNullOrBlank()) {
-            fetchWebFallbackMeta(cleanId)
-        } else {
-            null to null
-        }
-
-        val resolvedTitle = apiObj?.title?.takeIf { it.isNotBlank() }
-            ?: webTitle
-            ?: cleanId
-
-        val resolvedPoster = webPoster ?: buildPosterUrl(cleanId)
-
-        return SeriesMeta(
-            id = apiObj?.id?.takeIf { it.isNotBlank() } ?: cleanId,
-            title = resolvedTitle,
-            content = apiObj?.content,
-            version = apiObj?.version,
-            posterUrl = resolvedPoster,
+        val title = meta?.title?.takeIf { it.isNotBlank() } ?: cleanId
+        return VodSeriesItem(
+            seriesId = meta?.id?.takeIf { it.isNotBlank() } ?: cleanId,
+            seriesTitle = title,
+            genre = genreLabel,
+            thumb = buildThumbUrl(cleanId),
+            fanart = buildFanartUrl(cleanId),
         )
     }
 
-    private fun SeriesMeta.toSearchResponse(): SearchResponse {
+    private fun VodSeriesItem.toSearchResponse(): SearchResponse {
         return newMovieSearchResponse(
-            name = title,
-            url = "$mainUrl/video/title/$id",
-            type = TvType.Anime,
+            name = seriesTitle,
+            url = "$mainUrl/video/title/$seriesId?genre=${java.net.URLEncoder.encode(genre, "UTF-8")}",
+            type = TvType.TvSeries,
         ) {
-            this.posterUrl = this@toSearchResponse.posterUrl
+            this.posterUrl = thumb ?: fanart
         }
     }
 
@@ -157,20 +158,21 @@ class AbemaVodProvider : MainAPI() {
             return newHomePageResponse(emptyList(), hasNext = false)
         }
 
-        val items = featuredSeriesIds.mapNotNull { id ->
-            fetchSeriesMeta(id)?.toSearchResponse()
-        }
+        val sections = mutableListOf<HomePageList>()
+        for ((catId, catName) in initialCategories) {
+            val seriesIds = initialSeriesByCategory[catId].orEmpty()
+            if (seriesIds.isEmpty()) continue
 
-        val sections = if (items.isNotEmpty()) {
-            listOf(
-                HomePageList(
-                    name = "VOD Series",
-                    list = items,
-                    isHorizontalImages = false,
+            val items = seriesIds.map { sid -> fetchSeriesItem(sid, catName).toSearchResponse() }
+            if (items.isNotEmpty()) {
+                sections.add(
+                    HomePageList(
+                        name = catName,
+                        list = items,
+                        isHorizontalImages = false,
+                    )
                 )
-            )
-        } else {
-            emptyList()
+            }
         }
 
         return newHomePageResponse(list = sections, hasNext = false)
@@ -180,63 +182,92 @@ class AbemaVodProvider : MainAPI() {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return emptyList()
 
-        return featuredSeriesIds.mapNotNull { id ->
-            val meta = fetchSeriesMeta(id) ?: return@mapNotNull null
-            if (meta.title.lowercase().contains(q) || meta.id.lowercase().contains(q)) {
-                meta.toSearchResponse()
-            } else {
-                null
+        val allItems = mutableListOf<VodSeriesItem>()
+        for ((catId, catName) in initialCategories) {
+            for (sid in initialSeriesByCategory[catId].orEmpty()) {
+                allItems.add(fetchSeriesItem(sid, catName))
             }
         }
+
+        return allItems
+            .distinctBy { it.seriesId }
+            .filter { it.seriesTitle.lowercase().contains(q) || it.seriesId.lowercase().contains(q) }
+            .map { it.toSearchResponse() }
     }
 
+    // Meniru alur list_series + list_episodes dari add-on Kodi:
+    // mengambil metadata seri, season/episodeGroups, lalu seluruh episode/programs
     override suspend fun load(url: String): LoadResponse {
-        val seriesId = url.substringAfter("/video/title/")
+        val uri = runCatching { URI(url) }.getOrNull()
+        val seriesId = (uri?.path ?: url)
+            .substringAfter("/video/title/")
             .substringBefore("?")
             .substringBefore("/")
             .trim()
 
-        val meta = fetchSeriesMeta(seriesId) ?: SeriesMeta(
-            id = seriesId,
-            title = seriesId,
-            content = null,
-            version = null,
-            posterUrl = buildPosterUrl(seriesId),
-        )
+        val genreFromQuery = uri?.rawQuery
+            ?.split("&")
+            ?.firstOrNull { it.startsWith("genre=") }
+            ?.substringAfter("genre=")
+            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            ?.takeIf { it.isNotBlank() }
 
         val headers = authorizedApiHeaders()
-        val episodes = mutableListOf<Episode>()
+        val seriesObj = runCatching {
+            app.get("$apiBase/v1/video/series/$seriesId", headers = headers, timeout = 20)
+                .parsedSafe<SeriesApiResponse>()
+        }.getOrNull()
+
+        val seriesTitle = seriesObj?.title?.takeIf { it.isNotBlank() } ?: seriesId
+        val seriesVersion = seriesObj?.version
+
+        val collectedEpisodes = mutableListOf<VodEpisodeItem>()
         var offset = 0
-        val limit = 25
+        val limit = 50
+        var detectedSeasons: List<SeasonDto> = emptyList()
 
         while (true) {
-            val queryUrl = buildString {
-                append("$apiBase/v1/video/series/${meta.id}/programs")
+            val endpoint = buildString {
+                append("$apiBase/v1/video/series/$seriesId/programs")
                 append("?offset=$offset&order=seq&limit=$limit")
-                if (!meta.version.isNullOrBlank()) {
-                    append("&seriesVersion=${meta.version}")
+                if (!seriesVersion.isNullOrBlank()) {
+                    append("&seriesVersion=$seriesVersion")
                 }
             }
 
             val pageResp = runCatching {
-                app.get(queryUrl, headers = headers, timeout = 20)
+                app.get(endpoint, headers = headers, timeout = 20)
                     .parsedSafe<SeriesProgramsResponse>()
             }.getOrNull()
+
+            if (pageResp != null && pageResp.seasons.isNotEmpty() && detectedSeasons.isEmpty()) {
+                detectedSeasons = pageResp.seasons
+            }
 
             val batch = pageResp?.programs.orEmpty()
             if (batch.isEmpty()) break
 
-            batch.forEachIndexed { idx, ep ->
-                val epId = ep.id?.trim().orEmpty()
+            batch.forEachIndexed { idx, p ->
+                val epId = p.id?.trim().orEmpty()
                 if (epId.isNotEmpty()) {
-                    val epNum = ep.episode ?: (offset + idx + 1)
-                    val epTitle = ep.title?.takeIf { it.isNotBlank() } ?: "Episode $epNum"
-                    episodes.add(
-                        newEpisode("$mainUrl/video/episode/$epId") {
-                            this.name = epTitle
-                            this.episode = epNum
-                            this.description = ep.content
-                        }
+                    val epNum = p.episode ?: (offset + idx + 1)
+                    val groupLabel = detectedSeasons.firstOrNull()?.episodeGroups?.firstOrNull()?.name
+                    val epTitle = if (!groupLabel.isNullOrBlank()) {
+                        "$groupLabel - ${p.title?.takeIf { it.isNotBlank() } ?: "Episode $epNum"}"
+                    } else {
+                        p.title?.takeIf { it.isNotBlank() } ?: "Episode $epNum"
+                    }
+
+                    collectedEpisodes.add(
+                        VodEpisodeItem(
+                            id = epId,
+                            name = epTitle,
+                            desc = p.content,
+                            seasonNum = detectedSeasons.firstOrNull()?.sequence ?: 1,
+                            episodeNum = epNum,
+                            groupName = groupLabel,
+                            thumb = buildThumbUrl(seriesId),
+                        )
                     )
                 }
             }
@@ -245,14 +276,26 @@ class AbemaVodProvider : MainAPI() {
             offset += limit
         }
 
-        return newAnimeLoadResponse(
-            name = meta.title,
-            url = "$mainUrl/video/title/${meta.id}",
-            type = TvType.Anime,
+        val csEpisodes = collectedEpisodes.map { ep ->
+            newEpisode("$mainUrl/video/episode/${ep.id}") {
+                this.name = ep.name
+                this.season = ep.seasonNum
+                this.episode = ep.episodeNum
+                this.description = ep.desc
+                this.posterUrl = ep.thumb
+            }
+        }
+
+        return newTvSeriesLoadResponse(
+            name = seriesTitle,
+            url = "$mainUrl/video/title/$seriesId",
+            type = TvType.TvSeries,
+            episodes = csEpisodes,
         ) {
-            this.posterUrl = meta.posterUrl
-            this.plot = meta.content
-            this.episodes = mutableMapOf(DubStatus.None to episodes)
+            this.posterUrl = buildThumbUrl(seriesId)
+            this.backgroundPosterUrl = buildFanartUrl(seriesId)
+            this.plot = seriesObj?.content
+            this.tags = listOfNotNull(genreFromQuery)
             this.showStatus = ShowStatus.Completed
         }
     }
