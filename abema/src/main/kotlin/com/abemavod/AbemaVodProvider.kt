@@ -22,8 +22,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.net.URI
-import java.net.URLDecoder
-import java.net.URLEncoder
 
 class AbemaVodProvider : MainAPI() {
     override var mainUrl = "https://abema.tv"
@@ -43,28 +41,8 @@ class AbemaVodProvider : MainAPI() {
 
     private val extXKeyRegex = Regex("""#EXT-X-KEY:[^\n]*?URI="([^"]+)"[^\n]*""")
 
-    // Referensi judul awal bila API tidak mengembalikan judul (ganti dengan data Cache/seri aktif kamu)
-    private val fallbackTitlesBySeriesId = mapOf(
-        "90-1887" to "Series 90-1887",
-        "193-132" to "Series 193-132",
-        "25-1nzan-whrxe" to "Drama 25-1nzan-whrxe",
-        "26-2mzbynr-cph" to "Variety 26-2mzbynr-cph",
-    )
-
-    private val initialCategories = listOf(
-        "anime" to "Anime",
-        "drama" to "Drama",
-        "variety" to "Variety",
-        "news" to "News",
-    )
-
-    private val initialSeriesByCategory = mapOf(
-        "anime" to listOf("90-1887", "193-132"),
-        "drama" to listOf("25-1nzan-whrxe"),
-        "variety" to listOf("26-2mzbynr-cph"),
-        "news" to emptyList(),
-    )
-
+    // Merepresentasikan struktur item dari list_videos(category):
+    // series, series_title, genre, thumb, fanart
     private data class VodSeriesItem(
         val seriesId: String,
         val seriesTitle: String,
@@ -73,12 +51,14 @@ class AbemaVodProvider : MainAPI() {
         val fanart: String?,
     )
 
+    // Merepresentasikan episode dari list_episodes(season, group) / list_series(series)
     private data class VodEpisodeItem(
         val id: String,
         val name: String,
         val desc: String?,
         val seasonNum: Int?,
         val episodeNum: Int?,
+        val groupName: String?,
         val thumb: String?,
     )
 
@@ -113,6 +93,21 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("seasons") val seasons: List<SeasonDto> = emptyList(),
     )
 
+    // Seed daftar kategori & series awal; ganti/perluas sesuai sumber cache/daftar seri yang aktif
+    private val initialCategories = listOf(
+        "anime" to "Anime",
+        "drama" to "Drama",
+        "variety" to "Variety",
+        "news" to "News",
+    )
+
+    private val initialSeriesByCategory = mapOf(
+        "anime" to listOf("90-1887", "193-132"),
+        "drama" to listOf("25-1nzan-whrxe"),
+        "variety" to listOf("26-2mzbynr-cph"),
+        "news" to emptyList(),
+    )
+
     private suspend fun authorizedApiHeaders(): Map<String, String> {
         val userToken = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
         return if (!userToken.isNullOrBlank()) {
@@ -122,11 +117,11 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
-    private fun resolveSeriesTitle(seriesId: String, apiTitle: String?): String {
-        val cleanApi = apiTitle?.trim().orEmpty()
-        if (cleanApi.isNotEmpty()) return cleanApi
-        return fallbackTitlesBySeriesId[seriesId]?.takeIf { it.isNotBlank() } ?: seriesId
-    }
+    private fun buildThumbUrl(seriesId: String): String =
+        "https://image.p-c2-x.abema-tv.com/image/series/$seriesId/thumb001.png"
+
+    private fun buildFanartUrl(seriesId: String): String =
+        "https://image.p-c2-x.abema-tv.com/image/series/$seriesId/banner001.png"
 
     private suspend fun fetchSeriesItem(seriesId: String, genreLabel: String): VodSeriesItem {
         val cleanId = seriesId.trim()
@@ -134,27 +129,24 @@ class AbemaVodProvider : MainAPI() {
             app.get(
                 "$apiBase/v1/video/series/$cleanId",
                 headers = authorizedApiHeaders(),
-                timeout = 15,
+                timeout = 20,
             ).parsedSafe<SeriesApiResponse>()
         }.getOrNull()
 
-        val resolvedId = meta?.id?.takeIf { it.isNotBlank() } ?: cleanId
-        val resolvedTitle = resolveSeriesTitle(cleanId, meta?.title)
-
+        val title = meta?.title?.takeIf { it.isNotBlank() } ?: cleanId
         return VodSeriesItem(
-            seriesId = resolvedId,
-            seriesTitle = resolvedTitle,
+            seriesId = meta?.id?.takeIf { it.isNotBlank() } ?: cleanId,
+            seriesTitle = title,
             genre = genreLabel,
-            thumb = null,
-            fanart = null,
+            thumb = buildThumbUrl(cleanId),
+            fanart = buildFanartUrl(cleanId),
         )
     }
 
     private fun VodSeriesItem.toSearchResponse(): SearchResponse {
-        val encodedGenre = URLEncoder.encode(genre, "UTF-8")
         return newMovieSearchResponse(
             name = seriesTitle,
-            url = "$mainUrl/video/title/$seriesId?genre=$encodedGenre",
+            url = "$mainUrl/video/title/$seriesId?genre=${java.net.URLEncoder.encode(genre, "UTF-8")}",
             type = TvType.TvSeries,
         ) {
             this.posterUrl = thumb ?: fanart
@@ -199,12 +191,12 @@ class AbemaVodProvider : MainAPI() {
 
         return allItems
             .distinctBy { it.seriesId }
-            .filter {
-                it.seriesTitle.lowercase().contains(q) || it.seriesId.lowercase().contains(q)
-            }
+            .filter { it.seriesTitle.lowercase().contains(q) || it.seriesId.lowercase().contains(q) }
             .map { it.toSearchResponse() }
     }
 
+    // Meniru alur list_series + list_episodes dari add-on Kodi:
+    // mengambil metadata seri, season/episodeGroups, lalu seluruh episode/programs
     override suspend fun load(url: String): LoadResponse {
         val uri = runCatching { URI(url) }.getOrNull()
         val seriesId = (uri?.path ?: url)
@@ -217,16 +209,16 @@ class AbemaVodProvider : MainAPI() {
             ?.split("&")
             ?.firstOrNull { it.startsWith("genre=") }
             ?.substringAfter("genre=")
-            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
             ?.takeIf { it.isNotBlank() }
 
         val headers = authorizedApiHeaders()
         val seriesObj = runCatching {
-            app.get("$apiBase/v1/video/series/$seriesId", headers = headers, timeout = 15)
+            app.get("$apiBase/v1/video/series/$seriesId", headers = headers, timeout = 20)
                 .parsedSafe<SeriesApiResponse>()
         }.getOrNull()
 
-        val seriesTitle = resolveSeriesTitle(seriesId, seriesObj?.title)
+        val seriesTitle = seriesObj?.title?.takeIf { it.isNotBlank() } ?: seriesId
         val seriesVersion = seriesObj?.version
 
         val collectedEpisodes = mutableListOf<VodEpisodeItem>()
@@ -244,7 +236,7 @@ class AbemaVodProvider : MainAPI() {
             }
 
             val pageResp = runCatching {
-                app.get(endpoint, headers = headers, timeout = 15)
+                app.get(endpoint, headers = headers, timeout = 20)
                     .parsedSafe<SeriesProgramsResponse>()
             }.getOrNull()
 
@@ -260,11 +252,10 @@ class AbemaVodProvider : MainAPI() {
                 if (epId.isNotEmpty()) {
                     val epNum = p.episode ?: (offset + idx + 1)
                     val groupLabel = detectedSeasons.firstOrNull()?.episodeGroups?.firstOrNull()?.name
-                    val rawEpTitle = p.title?.takeIf { it.isNotBlank() } ?: "Episode $epNum"
                     val epTitle = if (!groupLabel.isNullOrBlank()) {
-                        "$groupLabel - $rawEpTitle"
+                        "$groupLabel - ${p.title?.takeIf { it.isNotBlank() } ?: "Episode $epNum"}"
                     } else {
-                        rawEpTitle
+                        p.title?.takeIf { it.isNotBlank() } ?: "Episode $epNum"
                     }
 
                     collectedEpisodes.add(
@@ -274,7 +265,8 @@ class AbemaVodProvider : MainAPI() {
                             desc = p.content,
                             seasonNum = detectedSeasons.firstOrNull()?.sequence ?: 1,
                             episodeNum = epNum,
-                            thumb = null,
+                            groupName = groupLabel,
+                            thumb = buildThumbUrl(seriesId),
                         )
                     )
                 }
@@ -300,8 +292,8 @@ class AbemaVodProvider : MainAPI() {
             type = TvType.TvSeries,
             episodes = csEpisodes,
         ) {
-            this.posterUrl = null
-            this.backgroundPosterUrl = null
+            this.posterUrl = buildThumbUrl(seriesId)
+            this.backgroundPosterUrl = buildFanartUrl(seriesId)
             this.plot = seriesObj?.content
             this.tags = listOfNotNull(genreFromQuery)
             this.showStatus = ShowStatus.Completed
