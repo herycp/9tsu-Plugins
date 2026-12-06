@@ -20,7 +20,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import java.net.URI
 
 class AbemaVodProvider : MainAPI() {
     override var mainUrl = "https://abema.tv"
@@ -38,6 +37,10 @@ class AbemaVodProvider : MainAPI() {
         "Origin" to "https://abema.tv",
         "Referer" to "https://abema.tv/",
     )
+
+    // ------------------------------------------------------------------
+    // Data classes
+    // ------------------------------------------------------------------
 
     private data class ThumbComponent(
         @JsonProperty("urlPrefix") val urlPrefix: String? = null,
@@ -69,8 +72,14 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("thumbPortraitComponent") val thumbPortraitComponent: ThumbComponent? = null,
     )
 
+    // BARU: paging untuk paginasi
+    private data class Paging(
+        @JsonProperty("next") val next: String? = null,
+    )
+
     private data class FeatureCardsResponse(
         @JsonProperty("cards") val cards: List<CardItem> = emptyList(),
+        @JsonProperty("paging") val paging: Paging? = null,
     )
 
     private data class EpisodeGroupItem(
@@ -120,28 +129,69 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList(),
     )
 
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    /**
+     * PENTING: gunakan "bearer" huruf kecil agar konsisten dengan AbemaAuthCrypto
+     * dan implementasi yt-dlp / plugin.video.abema. API Abema bisa menolak
+     * format "Bearer" (huruf besar) dengan respons kosong / 403.
+     */
     private suspend fun authorizedApiHeaders(): Map<String, String> {
         val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
         return if (!token.isNullOrBlank()) {
-            defaultHeaders + ("Authorization" to "Bearer $token")
+            defaultHeaders + ("Authorization" to "bearer $token")
         } else {
             defaultHeaders
         }
     }
 
-    private suspend fun fetchGenreCards(genreId: String, headers: Map<String, String>, limit: Int = 20): List<CardItem> {
-        val resp = runCatching {
-            app.get(
-                "$apiBase/v1/video/featureGenres/$genreId/cards",
-                params = mapOf(
-                    "limit" to limit.toString(),
-                    "onlyFree" to "true",
-                ),
-                headers = headers,
-                timeout = 20,
-            ).parsedSafe<FeatureCardsResponse>()
-        }.getOrNull()
-        return resp?.cards.orEmpty()
+    /**
+     * Ambil kartu-kartu sebuah genre dengan PAGINASI.
+     * Mengikuti pola `while not finish` pada plugin.video.abema
+     * (abema.py -> find_titles / featureGenres/cards).
+     */
+    private suspend fun fetchGenreCards(
+        genreId: String,
+        headers: Map<String, String>,
+        limit: Int = 40,
+    ): List<CardItem> {
+        val allCards = mutableListOf<CardItem>()
+        var next: String? = null
+        var finished = false
+
+        while (!finished && allCards.size < limit) {
+            val params = mutableMapOf(
+                "limit" to (limit - allCards.size).coerceAtLeast(1).toString(),
+                "onlyFree" to "true",
+            )
+            next?.let { params["next"] = it }
+
+            val resp = runCatching {
+                app.get(
+                    "$apiBase/v1/video/featureGenres/$genreId/cards",
+                    params = params,
+                    headers = headers,
+                    timeout = 20,
+                ).parsedSafe<FeatureCardsResponse>()
+            }.getOrNull()
+
+            val cards = resp?.cards.orEmpty()
+            if (cards.isEmpty()) {
+                finished = true
+            } else {
+                allCards.addAll(cards)
+                val n = resp?.paging?.next
+                if (n.isNullOrBlank() || n == next) {
+                    finished = true
+                } else {
+                    next = n
+                }
+            }
+        }
+
+        return allCards.take(limit)
     }
 
     private fun CardItem.toSearchResponse(): SearchResponse? {
@@ -158,12 +208,17 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Home page
+    // ------------------------------------------------------------------
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (page > 1) {
             return newHomePageResponse(emptyList(), hasNext = false)
         }
 
         val headers = authorizedApiHeaders()
+
         val genresResp = runCatching {
             app.get(
                 "$apiBase/v1/video/genres",
@@ -178,12 +233,30 @@ class AbemaVodProvider : MainAPI() {
         }.getOrNull()
 
         val sections = mutableListOf<HomePageList>()
-        for (genre in genresResp?.genres.orEmpty()) {
+
+        // Jika tidak ada genre dari endpoint, minimal tampilkan satu seksi
+        // (beberapa region tidak mengembalikan genreStructured).
+        if (genresResp?.genres.isNullOrEmpty()) {
+            val fallbackCards = fetchGenreCards("all", headers, limit = 40)
+            val items = fallbackCards.mapNotNull { it.toSearchResponse() }
+            if (items.isNotEmpty()) {
+                sections.add(
+                    HomePageList(
+                        name = "Rekomendasi",
+                        list = items,
+                        isHorizontalImages = false,
+                    )
+                )
+            }
+            return newHomePageResponse(list = sections, hasNext = false)
+        }
+
+        for (genre in genresResp.genres) {
             val gid = genre.id?.trim().orEmpty()
             val gname = genre.name?.trim().orEmpty()
             if (gid.isEmpty() || gname.isEmpty()) continue
 
-            val cards = fetchGenreCards(gid, headers, limit = 20)
+            val cards = fetchGenreCards(gid, headers, limit = 40)
             val searchItems = cards.mapNotNull { it.toSearchResponse() }
             if (searchItems.isNotEmpty()) {
                 sections.add(
@@ -199,11 +272,37 @@ class AbemaVodProvider : MainAPI() {
         return newHomePageResponse(list = sections, hasNext = false)
     }
 
+    // ------------------------------------------------------------------
+    // Search
+    // ------------------------------------------------------------------
+
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return emptyList()
 
         val headers = authorizedApiHeaders()
+
+        // Coba gunakan endpoint search resmi terlebih dahulu
+        // (mirip find_title pada plugin.video.abema).
+        val searchResp = runCatching {
+            app.get(
+                "$apiBase/v1/search",
+                params = mapOf(
+                    "q" to query,
+                    "limit" to "50",
+                    "device" to "web",
+                ),
+                headers = headers,
+                timeout = 20,
+            ).parsedSafe<FeatureCardsResponse>()
+        }.getOrNull()
+
+        val direct = searchResp?.cards.orEmpty().mapNotNull { it.toSearchResponse() }
+        if (direct.isNotEmpty()) {
+            return direct.distinctBy { it.url }
+        }
+
+        // Fallback: telusuri semua genre + paginasi
         val genresResp = runCatching {
             app.get(
                 "$apiBase/v1/video/genres",
@@ -221,7 +320,7 @@ class AbemaVodProvider : MainAPI() {
         for (genre in genresResp?.genres.orEmpty()) {
             val gid = genre.id?.trim().orEmpty()
             if (gid.isEmpty()) continue
-            for (card in fetchGenreCards(gid, headers, limit = 20)) {
+            for (card in fetchGenreCards(gid, headers, limit = 100)) {
                 val title = card.title?.trim().orEmpty()
                 val sid = card.seriesId?.trim().orEmpty()
                 if (title.lowercase().contains(q) || sid.lowercase().contains(q)) {
@@ -231,6 +330,10 @@ class AbemaVodProvider : MainAPI() {
         }
         return matches.distinctBy { it.url }
     }
+
+    // ------------------------------------------------------------------
+    // Load (series detail)
+    // ------------------------------------------------------------------
 
     private fun ProgramEntry.isFreeVod(): Boolean {
         val termsList = if (video != null && video.terms.isNotEmpty()) video.terms else terms
@@ -244,6 +347,7 @@ class AbemaVodProvider : MainAPI() {
             .trim()
 
         val headers = authorizedApiHeaders()
+
         val seriesInfo = runCatching {
             app.get(
                 "$apiBase/v1/contentlist/series/$seriesId",
@@ -287,9 +391,11 @@ class AbemaVodProvider : MainAPI() {
                             if (!entry.isFreeVod()) continue
                             val epId = entry.id?.trim().orEmpty()
                             if (epId.isEmpty()) continue
-                            val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                            val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() }
+                                ?: "Episode $epCounter"
                             val groupPrefix = grp.name?.takeIf { it.isNotBlank() }
-                            val finalTitle = if (groupPrefix != null) "$groupPrefix - $epTitle" else epTitle
+                            val finalTitle =
+                                if (groupPrefix != null) "$groupPrefix - $epTitle" else epTitle
                             episodes.add(
                                 newEpisode("$mainUrl/video/episode/$epId") {
                                     this.name = finalTitle
@@ -321,7 +427,8 @@ class AbemaVodProvider : MainAPI() {
                         if (!entry.isFreeVod()) continue
                         val epId = entry.id?.trim().orEmpty()
                         if (epId.isEmpty()) continue
-                        val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                        val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() }
+                            ?: "Episode $epCounter"
                         episodes.add(
                             newEpisode("$mainUrl/video/episode/$epId") {
                                 this.name = epTitle
@@ -353,7 +460,8 @@ class AbemaVodProvider : MainAPI() {
                 if (!entry.isFreeVod()) continue
                 val epId = entry.id?.trim().orEmpty()
                 if (epId.isEmpty()) continue
-                val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() }
+                    ?: "Episode $epCounter"
                 episodes.add(
                     newEpisode("$mainUrl/video/episode/$epId") {
                         this.name = epTitle
@@ -377,6 +485,10 @@ class AbemaVodProvider : MainAPI() {
             this.showStatus = ShowStatus.Completed
         }
     }
+
+    // ------------------------------------------------------------------
+    // Load links
+    // ------------------------------------------------------------------
 
     override suspend fun loadLinks(
         data: String,
