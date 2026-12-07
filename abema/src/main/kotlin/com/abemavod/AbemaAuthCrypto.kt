@@ -336,15 +336,44 @@ object AbemaAuthCrypto {
     }
 
     // Tabel rahasia dari Python
-    private val SECRET_TABLES = arrayOf(
-        intArrayOf(200, 196, 157, 49, 219, 232, 69, 76, 83, 241, 90, 229, 150, 242, 92, 15, 84, 148, 229, 112, 54, 1, 119, 2, 169, 57, 211, 105, 136, 202, 103, 168).map { it.toByte() }.toByteArray(),
-        intArrayOf(234, 169, 154, 104, 251, 227, 123, 14, 69, 153, 122, 248, 216, 214, 90, 81, 11, 135, 195, 113, 29, 23, 116, 2, 161, 38, 253, 115, 142, 200, 42, 189).map { it.toByte() }.toByteArray(),
-        intArrayOf(200, 165, 201, 110, 242, 224, 40, 65, 59, 242, 81, 195, 162, 188, 101, 3, 79, 254, 234, 10, 16, 95, 72, 35, 164, 67, 164, 71, 240, 227, 121, 199).map { it.toByte() }.toByteArray(),
-        intArrayOf(245, 130, 172, 48, 216, 131, 115, 127, 66, 236, 28, 185, 136, 252, 90, 79, 119, 243, 179, 12, 72, 39, 98, 61, 137, 71, 249, 115, 214, 177, 21, 172).map { it.toByte() }.toByteArray(),
-        intArrayOf(89, 223, 151, 248, 170, 122, 131, 80, 144, 118, 56, 163, 241, 252, 134, 140, 142, 29, 185, 213, 230, 84, 127, 54, 179, 36, 10, 155, 207, 175, 138, 50).map { it.toByte() }.toByteArray(),
-        intArrayOf(14, 100, 3, 93, 159, 22, 163, 57, 95, 210, 206, 203, 142, 255, 17, 137, 104).map { it.toByte() }.toByteArray()
+    private val SECRET_TABLES: Array<ByteArray> = arrayOf(
+        byteArrayOf(
+            200.toByte(), 196.toByte(), 157.toByte(), 49, 219.toByte(), 232.toByte(), 69, 76,
+            83, 241.toByte(), 90, 229.toByte(), 150.toByte(), 242.toByte(), 92, 15,
+            84, 148.toByte(), 229.toByte(), 112, 54, 1, 119, 2,
+            169.toByte(), 57, 211.toByte(), 105, 136.toByte(), 202.toByte(), 103, 168.toByte()
+        ),
+        byteArrayOf(
+            234.toByte(), 169.toByte(), 154.toByte(), 104, 251.toByte(), 227.toByte(), 123, 14,
+            69, 153.toByte(), 122, 248.toByte(), 216.toByte(), 214.toByte(), 90, 81,
+            11, 135.toByte(), 195.toByte(), 113, 29, 23, 116, 2,
+            161.toByte(), 38, 253.toByte(), 115, 142.toByte(), 200.toByte(), 42, 189.toByte()
+        ),
+        byteArrayOf(
+            200.toByte(), 165.toByte(), 201.toByte(), 110, 242.toByte(), 224.toByte(), 40, 65,
+            59, 242.toByte(), 81, 195.toByte(), 162.toByte(), 188.toByte(), 101, 3,
+            79, 254.toByte(), 234.toByte(), 10, 16, 95, 72, 35,
+            164.toByte(), 67, 164.toByte(), 71, 240.toByte(), 227.toByte(), 121, 199.toByte()
+        ),
+        byteArrayOf(
+            245.toByte(), 130.toByte(), 172.toByte(), 48, 216.toByte(), 131.toByte(), 115, 127,
+            66, 236.toByte(), 28, 185.toByte(), 136.toByte(), 252.toByte(), 90, 79,
+            119, 243.toByte(), 179.toByte(), 12, 72, 39, 98, 61,
+            137.toByte(), 71, 249.toByte(), 115, 214.toByte(), 177.toByte(), 21, 172.toByte()
+        ),
+        byteArrayOf(
+            89, 223.toByte(), 151.toByte(), 248.toByte(), 170.toByte(), 122, 131.toByte(), 80,
+            144.toByte(), 118, 56, 163.toByte(), 241.toByte(), 252.toByte(), 134.toByte(), 140,
+            142.toByte(), 29, 185.toByte(), 213.toByte(), 230.toByte(), 84, 127, 54,
+            179.toByte(), 36, 10, 155.toByte(), 207.toByte(), 175.toByte(), 138.toByte(), 50
+        ),
+        byteArrayOf(
+            14, 100, 3, 93, 159.toByte(), 22, 163.toByte(), 57,
+            95, 210.toByte(), 206.toByte(), 203.toByte(), 142.toByte(), 255.toByte(), 17, 137.toByte(),
+            104
+        )
     )
-    private val RC4_SEED_KEY = byteArrayOf(44, 128, 188.toByte(), 10, 35, 20)
+    private val RC4_SEED_KEY = byteArrayOf(44, 128.toByte(), 188.toByte(), 10, 35, 20)
 
     fun getYKey(kid: String, userId: String, ySlice: String): ByteArray {
         require(ySlice.isNotEmpty()) { "ySlice kosong" }
