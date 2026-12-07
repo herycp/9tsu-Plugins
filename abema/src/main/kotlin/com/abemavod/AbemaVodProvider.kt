@@ -32,6 +32,7 @@ import java.io.BufferedOutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.SocketException
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -650,7 +651,6 @@ class AbemaVodProvider : MainAPI() {
         // ============================================================
         logHeader("DASH", "Mencoba DASH ClearKey")
         try {
-            // --- STEP 1: Fetch MPD ---
             val mpdUrl = "$vodCdnBase/program/$episodeId/manifest.mpd"
             logStep("DASH", "STEP 1 fetch MPD: $mpdUrl")
             val mpdResp = app.get(mpdUrl, headers = headers).text
@@ -671,12 +671,10 @@ class AbemaVodProvider : MainAPI() {
                     val kidB64 = AbemaAuthCrypto.kidToBase64Url(rawDefaultKid)
                     logStep("DASH", "STEP 3 kidB64(url-safe)='$kidB64'")
 
-                    // --- STEP 4: Get media token ---
                     logStep("DASH", "STEP 4 request media token...")
                     val mediaToken = AbemaAuthCrypto.getMediaToken()
                     logStep("DASH", "STEP 4 mediaToken=${maskSecret(mediaToken)}")
 
-                    // --- STEP 5: Request license ---
                     val licenseUrl =
                         "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=program"
                     logStep(
@@ -724,7 +722,6 @@ class AbemaVodProvider : MainAPI() {
                             logStep("DASH", "STEP 7 (fallback dipakai karena server kid kosong)")
                         }
 
-                        // --- STEP 8: Derive key ---
                         val keyB64Url: String? = if (kVal.count { it == '.' } >= 2) {
                             val parts = kVal.split(".")
                             logStep("DASH", "STEP 8 (encrypted k) parts=${parts.size}")
@@ -786,7 +783,6 @@ class AbemaVodProvider : MainAPI() {
                             null
                         }
 
-                        // --- STEP 13: Validasi & callback ---
                         if (keyB64Url.isNullOrBlank()) {
                             Log.w(TAG, "[DASH] Key null/blank — skip ke HLS")
                         } else {
@@ -889,156 +885,176 @@ class AbemaVodProvider : MainAPI() {
                         try {
                             val client = proxyServer?.accept() ?: break
                             executor.execute {
-                                try {
-                                    client.soTimeout = 10000
-                                    val input = client.getInputStream().bufferedReader()
-                                    val requestLine = input.readLine() ?: return@execute
-                                    val parts = requestLine.split(" ")
-                                    val method = parts.getOrElse(0) { "?" }
-                                    val path = parts.getOrElse(1) { "/" }
-                                    val output = BufferedOutputStream(client.getOutputStream())
+                                client.use { sock ->
+                                    try {
+                                        sock.soTimeout = 10000
+                                        val input = sock.getInputStream().bufferedReader()
+                                        val requestLine = input.readLine() ?: return@execute
+                                        val parts = requestLine.split(" ")
+                                        val method = parts.getOrElse(0) { "?" }
+                                        val path = parts.getOrElse(1) { "/" }
+                                        val output = BufferedOutputStream(sock.getOutputStream(), 16 * 1024)
 
-                                    var line = input.readLine()
-                                    while (line != null && line.isNotEmpty()) line = input.readLine()
+                                        var line = input.readLine()
+                                        while (line != null && line.isNotEmpty()) line = input.readLine()
 
-                                    Log.d(TAG, "[PROXY] -> $method ${pv(path, 120)}")
+                                        Log.d(TAG, "[PROXY] -> $method ${pv(path, 120)}")
 
-                                    when {
-                                        path.startsWith("/playlist") -> {
-                                            val urlParam = path.substringAfter("url=", "")
-                                            val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
-                                            Log.d(TAG, "[PROXY]   playlist target=${pv(targetUrl, 100)}")
+                                        when {
+                                            path.startsWith("/playlist") -> {
+                                                val urlParam = path.substringAfter("url=", "")
+                                                val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
+                                                Log.d(TAG, "[PROXY]   playlist target=${pv(targetUrl, 100)}")
 
-                                            val conn = URL(targetUrl).openConnection() as HttpURLConnection
-                                            conn.connectTimeout = 10000
-                                            conn.readTimeout = 15000
-                                            conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                            conn.setRequestProperty(
-                                                "Authorization",
-                                                runBlocking { authorizedApiHeaders() }["Authorization"] ?: "",
-                                            )
+                                                val conn = URL(targetUrl).openConnection() as HttpURLConnection
+                                                val text = try {
+                                                    conn.connectTimeout = 10000
+                                                    conn.readTimeout = 15000
+                                                    conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
+                                                    conn.setRequestProperty(
+                                                        "Authorization",
+                                                        runBlocking { authorizedApiHeaders() }["Authorization"] ?: "",
+                                                    )
+                                                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                                                    Log.d(TAG, "[PROXY]   playlist HTTP=${conn.responseCode} len=${body.length}")
+                                                    body
+                                                } finally {
+                                                    conn.disconnect()
+                                                }
 
-                                            val text = conn.inputStream.bufferedReader().use { it.readText() }
-                                            val httpCode = conn.responseCode
-                                            conn.disconnect()
-                                            Log.d(TAG, "[PROXY]   playlist HTTP=$httpCode len=${text.length}")
+                                                val rewritten = StringBuilder()
+                                                var isNextVariant = false
+                                                var keyCount = 0
+                                                var segCount = 0
 
-                                            val rewritten = StringBuilder()
-                                            var isNextVariant = false
-                                            var keyCount = 0
-                                            var segCount = 0
-
-                                            for (l in text.lines()) {
-                                                if (l.startsWith("#EXT-X-KEY")) {
-                                                    val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
-                                                    val ticket = ticketRegex.find(l)?.groupValues?.get(1)
-                                                    if (ticket != null) {
-                                                        Log.d(TAG, "[PROXY]   decrypt ticket=${pv(ticket, 30)}")
-                                                        val keyBytes = synchronized(keyDecryptLock) {
-                                                            decryptedKeyCache.getOrPut(ticket) {
-                                                                runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket) }
+                                                for (l in text.lines()) {
+                                                    if (l.startsWith("#EXT-X-KEY")) {
+                                                        val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
+                                                        val ticket = ticketRegex.find(l)?.groupValues?.get(1)
+                                                        if (ticket != null) {
+                                                            Log.d(TAG, "[PROXY]   decrypt ticket=${pv(ticket, 30)}")
+                                                            val keyBytes = synchronized(keyDecryptLock) {
+                                                                decryptedKeyCache.getOrPut(ticket) {
+                                                                    runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket) }
+                                                                }
                                                             }
-                                                        }
-                                                        Log.d(
-                                                            TAG,
-                                                            "[PROXY]   keyBytes=${hx(keyBytes, 16)} (cached=${decryptedKeyCache.containsKey(ticket)})",
-                                                        )
-                                                        val sessionId = UUID.randomUUID().toString()
-                                                        sessionEntries[sessionId] = SessionEntry(ticket, System.currentTimeMillis())
-                                                        pruneExpiredSessions()
-                                                        keyCount++
+                                                            Log.d(
+                                                                TAG,
+                                                                "[PROXY]   keyBytes=${hx(keyBytes, 16)} (cached=${decryptedKeyCache.containsKey(ticket)})",
+                                                            )
+                                                            val sessionId = UUID.randomUUID().toString()
+                                                            sessionEntries[sessionId] = SessionEntry(ticket, System.currentTimeMillis())
+                                                            pruneExpiredSessions()
+                                                            keyCount++
 
-                                                        val newLine = l.replace(
-                                                            ticketRegex,
-                                                            """URI="http://127.0.0.1:$proxyPort/key/$sessionId"""",
-                                                        )
-                                                        rewritten.append(newLine).append("\n")
+                                                            val newLine = l.replace(
+                                                                ticketRegex,
+                                                                """URI="http://127.0.0.1:$proxyPort/key/$sessionId"""",
+                                                            )
+                                                            rewritten.append(newLine).append("\n")
+                                                        } else {
+                                                            rewritten.append(l).append("\n")
+                                                        }
+                                                    } else if (isNextVariant) {
+                                                        val absoluteUrl = URL(URL(targetUrl), l.trim()).toString()
+                                                        val encoded = URLEncoder.encode(absoluteUrl, "UTF-8")
+                                                        rewritten.append("http://127.0.0.1:$proxyPort/playlist?url=$encoded\n")
+                                                        isNextVariant = false
+                                                    } else if (l.startsWith("#EXT-X-STREAM-INF")) {
+                                                        rewritten.append(l).append("\n")
+                                                        isNextVariant = true
+                                                    } else if (!l.startsWith("#") && l.trim().isNotEmpty()) {
+                                                        val absoluteUrl = URL(URL(targetUrl), l.trim()).toString()
+                                                        val encoded = URLEncoder.encode(absoluteUrl, "UTF-8")
+                                                        rewritten.append("http://127.0.0.1:$proxyPort/segment?url=$encoded\n")
+                                                        segCount++
                                                     } else {
                                                         rewritten.append(l).append("\n")
                                                     }
-                                                } else if (isNextVariant) {
-                                                    val absoluteUrl = URL(URL(targetUrl), l.trim()).toString()
-                                                    val encoded = URLEncoder.encode(absoluteUrl, "UTF-8")
-                                                    rewritten.append("http://127.0.0.1:$proxyPort/playlist?url=$encoded\n")
-                                                    isNextVariant = false
-                                                } else if (l.startsWith("#EXT-X-STREAM-INF")) {
-                                                    rewritten.append(l).append("\n")
-                                                    isNextVariant = true
-                                                } else if (!l.startsWith("#") && l.trim().isNotEmpty()) {
-                                                    val absoluteUrl = URL(URL(targetUrl), l.trim()).toString()
-                                                    val encoded = URLEncoder.encode(absoluteUrl, "UTF-8")
-                                                    rewritten.append("http://127.0.0.1:$proxyPort/segment?url=$encoded\n")
-                                                    segCount++
-                                                } else {
-                                                    rewritten.append(l).append("\n")
                                                 }
-                                            }
 
-                                            Log.d(TAG, "[PROXY]   rewritten: keys=$keyCount segs=$segCount")
+                                                Log.d(TAG, "[PROXY]   rewritten: keys=$keyCount segs=$segCount")
 
-                                            val responseBytes = rewritten.toString().toByteArray()
-                                            output.write(
-                                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${responseBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray()
-                                            )
-                                            if (method == "GET") output.write(responseBytes)
-                                        }
-                                        path.startsWith("/key/") -> {
-                                            val id = path.removePrefix("/key/")
-                                            val entry = sessionEntries[id]
-                                            if (entry != null) {
-                                                val keyBytes = synchronized(keyDecryptLock) {
-                                                    decryptedKeyCache.getOrPut(entry.ticket) {
-                                                        runBlocking { AbemaAuthCrypto.decryptLicenseKey(entry.ticket) }
-                                                    }
-                                                }
-                                                Log.d(
-                                                    TAG,
-                                                    "[PROXY]   serve key[$id] len=${keyBytes.size} hex=${hx(keyBytes, 16)}",
-                                                )
+                                                val responseBytes = rewritten.toString().toByteArray()
                                                 output.write(
-                                                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${keyBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray()
+                                                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${responseBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray()
                                                 )
-                                                if (method == "GET") output.write(keyBytes)
-                                            } else {
-                                                Log.w(TAG, "[PROXY]   key[$id] TIDAK DITEMUKAN")
-                                                output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
+                                                if (method == "GET") output.write(responseBytes)
+                                                output.flush()
                                             }
-                                        }
-                                        path.startsWith("/segment") -> {
-                                            val urlParam = path.substringAfter("url=", "")
-                                            val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
+                                            path.startsWith("/key/") -> {
+                                                val id = path.removePrefix("/key/")
+                                                val entry = sessionEntries[id]
+                                                if (entry != null) {
+                                                    val keyBytes = synchronized(keyDecryptLock) {
+                                                        decryptedKeyCache.getOrPut(entry.ticket) {
+                                                            runBlocking { AbemaAuthCrypto.decryptLicenseKey(entry.ticket) }
+                                                        }
+                                                    }
+                                                    Log.d(
+                                                        TAG,
+                                                        "[PROXY]   serve key[$id] len=${keyBytes.size} hex=${hx(keyBytes, 16)}",
+                                                    )
+                                                    output.write(
+                                                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${keyBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray()
+                                                    )
+                                                    if (method == "GET") output.write(keyBytes)
+                                                } else {
+                                                    Log.w(TAG, "[PROXY]   key[$id] TIDAK DITEMUKAN")
+                                                    output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
+                                                }
+                                                output.flush()
+                                            }
+                                            path.startsWith("/segment") -> {
+                                                val urlParam = path.substringAfter("url=", "")
+                                                val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
 
-                                            val conn = URL(targetUrl).openConnection() as HttpURLConnection
-                                            conn.connectTimeout = 10000
-                                            conn.readTimeout = 15000
-                                            conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                            conn.setRequestProperty(
-                                                "Authorization",
-                                                runBlocking { authorizedApiHeaders() }["Authorization"] ?: "",
-                                            )
+                                                val conn = URL(targetUrl).openConnection() as HttpURLConnection
+                                                try {
+                                                    conn.connectTimeout = 10000
+                                                    conn.readTimeout = 15000
+                                                    conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
+                                                    conn.setRequestProperty(
+                                                        "Authorization",
+                                                        runBlocking { authorizedApiHeaders() }["Authorization"] ?: "",
+                                                    )
 
-                                            val code = conn.responseCode
-                                            Log.d(TAG, "[PROXY]   segment HTTP=$code url=${pv(targetUrl, 80)}")
-                                            output.write("HTTP/1.1 $code ${conn.responseMessage}\r\n".toByteArray())
-                                            conn.headerFields.forEach { (k, v) ->
-                                                if (k != null && k.lowercase() !in listOf("transfer-encoding", "connection", "content-length")) {
-                                                    v?.forEach { output.write("$k: $it\r\n".toByteArray()) }
+                                                    val code = conn.responseCode
+                                                    Log.d(TAG, "[PROXY]   segment HTTP=$code url=${pv(targetUrl, 80)}")
+                                                    output.write("HTTP/1.1 $code ${conn.responseMessage ?: "OK"}\r\n".toByteArray())
+                                                    conn.headerFields.forEach { (k, v) ->
+                                                        if (k != null && k.lowercase() !in listOf("transfer-encoding", "connection", "content-length")) {
+                                                            v?.forEach { output.write("$k: $it\r\n".toByteArray()) }
+                                                        }
+                                                    }
+                                                    output.write("Access-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+
+                                                    if (method == "GET" && code == 200) {
+                                                        conn.inputStream.use { inputStream ->
+                                                            val buf = ByteArray(16 * 1024)
+                                                            while (true) {
+                                                                val read = inputStream.read(buf)
+                                                                if (read == -1) break
+                                                                output.write(buf, 0, read)
+                                                            }
+                                                        }
+                                                    }
+                                                    output.flush()
+                                                } finally {
+                                                    conn.disconnect()
                                                 }
                                             }
-                                            output.write("Access-Control-Allow-Origin: *\r\n\r\n".toByteArray())
-
-                                            if (method == "GET" && code == 200) {
-                                                conn.inputStream.use { it.copyTo(output) }
+                                            else -> {
+                                                Log.w(TAG, "[PROXY] path tidak dikenali: $path")
+                                                output.write("HTTP/1.1 400 Bad Request\r\n\r\n".toByteArray())
+                                                output.flush()
                                             }
-                                            conn.disconnect()
                                         }
-                                        else -> Log.w(TAG, "[PROXY] path tidak dikenali: $path")
+                                    } catch (_: SocketException) {
+                                        Log.d(TAG, "[PROXY] koneksi klien ditutup (SocketException)")
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "[PROXY] error: ${e.message}", e)
                                     }
-                                    output.flush()
-                                } catch (e: Exception) {
-                                    Log.e(TAG, "[PROXY] error: ${e.message}", e)
-                                } finally {
-                                    runCatching { client.close() }
                                 }
                             }
                         } catch (e: Exception) {

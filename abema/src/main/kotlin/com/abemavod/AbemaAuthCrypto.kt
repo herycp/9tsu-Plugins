@@ -49,7 +49,6 @@ object AbemaAuthCrypto {
     @Volatile private var mediaTokenFetchedAtMs: Long = 0L
     private const val MEDIA_TOKEN_TTL_MS = 300_000L
 
-    // --- DATA CLASSES ---
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class UserProfile(
         @JsonProperty("userId") val userId: String? = null,
@@ -118,10 +117,14 @@ object AbemaAuthCrypto {
     }
 
     fun normalizeKeyToB64Url(rawDec: ByteArray): String? {
-        if (rawDec.isEmpty()) return null
+        if (rawDec.isEmpty()) {
+            Log.w(TAG, "[NORM] rawDec kosong")
+            return null
+        }
 
-        // Cek apakah hasil dekripsi berupa teks ASCII (Base64URL, Base64, atau 32-char hex)
         val asText = String(rawDec, StandardCharsets.UTF_8).trim()
+        Log.d(TAG, "[NORM] rawDec=${rawDec.size}b asText='$asText' (len=${asText.length})")
+
         if (asText.isNotEmpty() && asText.all { it.code in 32..126 }) {
             if (asText.length == 32 && asText.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
                 val hexBytes = runCatching { hexToBytes(asText) }.getOrNull()
@@ -129,19 +132,23 @@ object AbemaAuthCrypto {
                     return b64UrlNoPad(hexBytes)
                 }
             }
+
             val stdB64 = asText.replace('-', '+').replace('_', '/')
             val padded = stdB64.padEnd(((stdB64.length + 3) / 4) * 4, '=')
             val decodedTextBytes = runCatching { Base64.decode(padded, Base64.DEFAULT) }.getOrNull()
-            if (decodedTextBytes != null && decodedTextBytes.size == 16) {
-                return b64UrlNoPad(decodedTextBytes)
+            if (decodedTextBytes != null) {
+                Log.d(TAG, "[NORM] decodedTextBytes=${decodedTextBytes.size}b hex=${bytesToHex(decodedTextBytes)}")
+                if (decodedTextBytes.size == 16) {
+                    return b64UrlNoPad(decodedTextBytes)
+                }
             }
         }
 
-        // Fallback jika rawDec langsung berupa key biner 16 byte
         if (rawDec.size == 16) {
             return b64UrlNoPad(rawDec)
         }
 
+        Log.w(TAG, "[NORM] Gagal menormalkan key dari ${rawDec.size}b")
         return null
     }
 
@@ -213,27 +220,31 @@ object AbemaAuthCrypto {
             val (responseCode, rawBody) = withContext(Dispatchers.IO) {
                 val url = URL("$API_BASE/v1/users")
                 val conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.connectTimeout = 20000
-                conn.readTimeout = 20000
+                try {
+                    conn.requestMethod = "POST"
+                    conn.doOutput = true
+                    conn.connectTimeout = 20000
+                    conn.readTimeout = 20000
 
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("Accept", "application/json")
-                conn.setRequestProperty("Origin", "https://abema.tv")
-                conn.setRequestProperty("Referer", "https://abema.tv/")
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                conn.setRequestProperty("Accept-Language", "ja,en-US;q=0.9,en;q=0.8")
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.setRequestProperty("Accept", "application/json")
+                    conn.setRequestProperty("Origin", "https://abema.tv")
+                    conn.setRequestProperty("Referer", "https://abema.tv/")
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    conn.setRequestProperty("Accept-Language", "ja,en-US;q=0.9,en;q=0.8")
 
-                val bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
-                conn.setFixedLengthStreamingMode(bodyBytes.size)
-                conn.outputStream.use { it.write(bodyBytes) }
+                    val bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+                    conn.setFixedLengthStreamingMode(bodyBytes.size)
+                    conn.outputStream.use { it.write(bodyBytes) }
 
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
 
-                Pair(code, body)
+                    Pair(code, body)
+                } finally {
+                    conn.disconnect()
+                }
             }
 
             if (responseCode != 200) {
@@ -397,10 +408,6 @@ object AbemaAuthCrypto {
         return aesEcbDecrypt16(encVideoKey, encKey)
     }
 
-    // ========================================================================
-    // DEKRIPSI LICENSE HLS (dipanggil oleh proxy)
-    // ========================================================================
-
     suspend fun decryptLicenseKey(ticket: String, cid: String): ByteArray {
         val mediaToken = getMediaToken()
         val uToken = ensureUserToken()
@@ -445,10 +452,6 @@ object AbemaAuthCrypto {
             hexToBytes(k)
         }
     }
-
-    // ========================================================================
-    // ALGORITMA DEKRIPSI DARI PYTHON (decryptor.py, get_f.py, get_ir.py, get_yr.py)
-    // ========================================================================
 
     private fun rc4Crypt(key: ByteArray, input: ByteArray): ByteArray {
         val s = IntArray(256) { it }
