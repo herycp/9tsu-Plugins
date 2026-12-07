@@ -17,13 +17,13 @@ import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
-import com.lagradost.cloudstream3.utils.DRMType
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.util.Base64
+import java.util.UUID
 
 class AbemaVodProvider : MainAPI() {
     override var mainUrl = "https://abema.tv"
@@ -426,26 +426,25 @@ class AbemaVodProvider : MainAPI() {
             }
 
             println("AbemaDebug: Tiket ditemukan. Membongkar kunci video...")
-            // Bongkar tiket menjadi kunci video (16 bytes)
             val decryptedKeyBytes = AbemaAuthCrypto.decryptLicenseKey(ticket)
-            
-            // Ubah kunci ke format Base64 URL-Safe (standar ClearKey)
             val decryptedKeyB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(decryptedKeyBytes)
             println("AbemaDebug: Kunci berhasil dibongkar: $decryptedKeyB64")
 
-            // KID (Key ID) untuk Abema bisa menggunakan dummy (16 byte berisi nol)
-            val dummyKid = "AAAAAAAAAAAAAAAAAAAAAA"
-            
-            // Kirim ke ExoPlayer menggunakan metode ClearKey
+            // UUID standar untuk ClearKey DRM
+            val clearKeyUuid = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b")
+            val dummyKid = "AAAAAAAAAAAAAAAAAAAAAA" // 16 byte nol dalam Base64Url
+
+            // Gunakan newDrmExtractorLink dengan parameter yang benar
             callback(
                 newDrmExtractorLink(
-                    name = this.name,
+                    source = this.name,
+                    name = "${this.name} HLS",
                     url = playlistUrl,
                     type = ExtractorLinkType.M3U8,
-                    drmType = DRMType.CLEARKEY,
-                    kid = dummyKid,
-                    key = decryptedKeyB64
+                    uuid = clearKeyUuid,
                 ) {
+                    this.kid = dummyKid
+                    this.key = decryptedKeyB64
                     this.referer = "$mainUrl/"
                     this.headers = headers
                     this.quality = Qualities.Unknown.value
@@ -457,7 +456,7 @@ class AbemaVodProvider : MainAPI() {
         } catch (e: Exception) {
             println("AbemaDebug: [ERROR] Gagal memproses video: ${e.message}")
             e.printStackTrace()
-            // Fallback jika gagal, coba putar tanpa dekripsi (siapa tahu server mengizinkan)
+            // Fallback jika gagal
             callback(newExtractorLink(
                 source = this.name,
                 name = "${this.name} HLS (Fallback)",
