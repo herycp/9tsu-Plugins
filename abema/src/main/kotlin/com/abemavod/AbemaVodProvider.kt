@@ -717,7 +717,6 @@ class AbemaVodProvider : MainAPI() {
                         Log.v(TAG, "  [DASH] kVal preview=${pv(kVal, 60)}")
                         logStep("DASH", "STEP 6 serverKid='$serverKidRaw'")
 
-                        // FIX #3: fallback ke kidB64 (base64url)
                         val rawRespKid = serverKidRaw.ifBlank { kidB64 }
                         val kidB64Url = AbemaAuthCrypto.kidToBase64Url(rawRespKid)
                         logStep("DASH", "STEP 7 rawRespKid='$rawRespKid' -> kidB64Url='$kidB64Url'")
@@ -742,7 +741,7 @@ class AbemaVodProvider : MainAPI() {
                             logStep("DASH", "STEP 8 ySlice(lastChar)='${ySlice.lastOrNull()}' (version flag)")
                             logStep("DASH", "STEP 8 hashIv(len=${hashIv.length})='$hashIv'")
 
-                            AbemaAuthCrypto.ensureUserToken()
+                            AbemaAuthCrypto.ensureUserToken(forceNew = AbemaAuthCrypto.getMemberId().isNullOrBlank())
                             val memberId = AbemaAuthCrypto.getMemberId()
                             logStep("DASH", "STEP 8 memberId=${maskSecret(memberId)}")
 
@@ -750,12 +749,6 @@ class AbemaVodProvider : MainAPI() {
                                 Log.w(TAG, "[DASH] memberId kosong — tidak bisa derive key")
                                 null
                             } else {
-                                // ==================================================
-                                //  FIX #1 (KRITIS): pakai episodeId sebagai cid
-                                //  (bukan rawRespKid). Server memakai cid=episodeId
-                                //  dari URL license sebagai input HMAC di getYKey.
-                                //  Ini persis sama dengan HLS 2-arg decryptLicenseKey.
-                                // ==================================================
                                 logStep(
                                     "DASH",
                                     "STEP 9 getYKey(cid='$episodeId', uid=${maskSecret(memberId)}, ySlice=${pv(ySlice, 20)})",
@@ -806,7 +799,6 @@ class AbemaVodProvider : MainAPI() {
 
                             logStep("DASH", "STEP 13 keyBytes decoded=${hx(keyBytes, 16)}")
 
-                            // FIX #2: hanya return true jika key 16 byte
                             if (keyBytes != null && keyBytes.size == 16) {
                                 logStep(
                                     "DASH",

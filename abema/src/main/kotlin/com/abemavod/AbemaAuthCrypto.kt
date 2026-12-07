@@ -119,17 +119,29 @@ object AbemaAuthCrypto {
 
     fun normalizeKeyToB64Url(rawDec: ByteArray): String? {
         if (rawDec.isEmpty()) return null
+
+        // Cek apakah hasil dekripsi berupa teks ASCII (Base64URL, Base64, atau 32-char hex)
+        val asText = String(rawDec, StandardCharsets.UTF_8).trim()
+        if (asText.isNotEmpty() && asText.all { it.code in 32..126 }) {
+            if (asText.length == 32 && asText.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+                val hexBytes = runCatching { hexToBytes(asText) }.getOrNull()
+                if (hexBytes != null && hexBytes.size == 16) {
+                    return b64UrlNoPad(hexBytes)
+                }
+            }
+            val stdB64 = asText.replace('-', '+').replace('_', '/')
+            val padded = stdB64.padEnd(((stdB64.length + 3) / 4) * 4, '=')
+            val decodedTextBytes = runCatching { Base64.decode(padded, Base64.DEFAULT) }.getOrNull()
+            if (decodedTextBytes != null && decodedTextBytes.size == 16) {
+                return b64UrlNoPad(decodedTextBytes)
+            }
+        }
+
+        // Fallback jika rawDec langsung berupa key biner 16 byte
         if (rawDec.size == 16) {
             return b64UrlNoPad(rawDec)
         }
-        val text = String(rawDec, StandardCharsets.UTF_8).trim()
-        if (text.isNotEmpty() && !text.startsWith("[Padding error")) {
-            if (text.length == 32 && text.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
-                return b64UrlNoPad(hexToBytes(text))
-            }
-            val normalized = normalizeToB64UrlString(text)
-            if (normalized.isNotBlank()) return normalized
-        }
+
         return null
     }
 
@@ -181,7 +193,13 @@ object AbemaAuthCrypto {
         synchronized(lock) {
             val existingToken = userToken
             val existingDev = deviceId
-            if (!forceNew && !existingToken.isNullOrBlank() && !existingDev.isNullOrBlank()) {
+            val existingMember = memberId
+            if (
+                !forceNew &&
+                !existingToken.isNullOrBlank() &&
+                !existingDev.isNullOrBlank() &&
+                !existingMember.isNullOrBlank()
+            ) {
                 return existingToken
             }
         }
@@ -408,6 +426,7 @@ object AbemaAuthCrypto {
 
         return if (k.count { it == '.' } >= 2) {
             val parts = k.split(".")
+            ensureUserToken(forceNew = getMemberId().isNullOrBlank())
             val uid = getMemberId() ?: throw IllegalStateException("memberId kosong")
             val derivedY = getYKey(kid, uid, parts[1])
             aesDecryptBytes(parts[2], derivedY, decodeBase58(parts[0]))
