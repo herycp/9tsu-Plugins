@@ -423,7 +423,7 @@ class AbemaVodProvider : MainAPI() {
                         .encodeToString(AbemaAuthCrypto.hexToBytes(kidStr))
 
                     val mediaToken = AbemaAuthCrypto.getMediaToken()
-                    val licenseUrl = "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=episode"
+                    val licenseUrl = "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=program"
                     val jsonPayload = ObjectMapper().writeValueAsString(
                         mapOf("kids" to listOf(kidB64), "type" to "temporary")
                     )
