@@ -78,6 +78,7 @@ class AbemaVodProvider : MainAPI() {
     private data class GenresResponse(@JsonProperty("genres") val genres: List<GenreItem> = emptyList())
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class Paging(@JsonProperty("next") val next: String? = null)
+    
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class CardItem(
         @JsonProperty("seriesId") val seriesId: String? = null,
@@ -89,6 +90,7 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("cards") val cards: List<CardItem> = emptyList(),
         @JsonProperty("paging") val paging: Paging? = null,
     )
+    
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class EpisodeGroupItem(@JsonProperty("id") val id: String? = null, @JsonProperty("name") val name: String? = null)
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -97,12 +99,17 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("sequence") val sequence: Int? = null,
         @JsonProperty("episodeGroups") val episodeGroups: List<EpisodeGroupItem> = emptyList(),
     )
+    
+    // UPDATE: Tambahkan thumbComponent di ContentListSeriesResponse
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ContentListSeriesResponse(
         @JsonProperty("title") val title: String? = null,
         @JsonProperty("content") val content: String? = null,
+        @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
+        @JsonProperty("thumbPortraitComponent") val thumbPortraitComponent: ThumbComponent? = null,
         @JsonProperty("seasons") val seasons: List<SeasonItem> = emptyList(),
     )
+    
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class TermItem(@JsonProperty("onDemandType") val onDemandType: Int? = null)
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -148,8 +155,8 @@ class AbemaVodProvider : MainAPI() {
         return allCards.take(limit)
     }
 
+    // UPDATE: Paginasi Halaman Utama
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
         val headers = authorizedApiHeaders()
         val sections = mutableListOf<HomePageList>()
 
@@ -159,7 +166,15 @@ class AbemaVodProvider : MainAPI() {
 
         if (genresResp == null || genresResp.genres.isEmpty()) return newHomePageResponse(emptyList(), hasNext = false)
 
-        for (genre in genresResp.genres.take(5)) {
+        // Paginasi genre: 3 genre per halaman (misal Hal 1: Anime/New, Hal 2: Variety/Drama, Hal 3: News, dll)
+        val genresPerPage = 3
+        val startIndex = (page - 1) * genresPerPage
+        if (startIndex >= genresResp.genres.size) return newHomePageResponse(emptyList(), hasNext = false)
+
+        val genresToLoad = genresResp.genres.drop(startIndex).take(genresPerPage)
+        val hasNext = (startIndex + genresPerPage) < genresResp.genres.size
+
+        for (genre in genresToLoad) {
             val gid = genre.id?.trim().orEmpty()
             val gname = genre.name?.trim().orEmpty()
             if (gid.isEmpty() || gname.isEmpty()) continue
@@ -169,11 +184,16 @@ class AbemaVodProvider : MainAPI() {
                 val sid = card.seriesId?.trim().orEmpty()
                 val title = card.title?.trim().orEmpty()
                 if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
-                newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { this.posterUrl = card.thumbComponent?.toUrl() }
+                newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
+                    this.posterUrl = card.thumbComponent?.toUrl() 
+                }
             }
-            if (searchItems.isNotEmpty()) sections.add(HomePageList(name = gname, list = searchItems, isHorizontalImages = false))
+            if (searchItems.isNotEmpty()) {
+                sections.add(HomePageList(name = gname, list = searchItems, isHorizontalImages = false))
+            }
         }
-        return newHomePageResponse(list = sections, hasNext = false)
+        
+        return newHomePageResponse(list = sections, hasNext = hasNext)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -188,7 +208,9 @@ class AbemaVodProvider : MainAPI() {
             val sid = card.seriesId?.trim().orEmpty()
             val title = card.title?.trim().orEmpty()
             if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
-            newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { this.posterUrl = card.thumbComponent?.toUrl() }
+            newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
+                this.posterUrl = card.thumbComponent?.toUrl() 
+            }
         }.distinctBy { it.url }
     }
 
@@ -206,6 +228,7 @@ class AbemaVodProvider : MainAPI() {
         }.getOrNull()
 
         val title = seriesInfo?.title?.takeIf { it.isNotBlank() } ?: seriesId
+        val poster = seriesInfo?.thumbComponent?.toUrl() ?: seriesInfo?.thumbPortraitComponent?.toUrl()
         val episodes = mutableListOf<Episode>()
         var epCounter = 1
 
@@ -284,8 +307,10 @@ class AbemaVodProvider : MainAPI() {
             }
         }
 
+        // UPDATE: Memasukkan posterUrl agar muncul di halaman deskripsi
         return newTvSeriesLoadResponse(name = title, url = "$mainUrl/video/title/$seriesId", type = TvType.TvSeries, episodes = episodes) {
             this.plot = seriesInfo?.content
+            this.posterUrl = poster
             this.showStatus = ShowStatus.Completed
         }
     }
@@ -300,7 +325,6 @@ class AbemaVodProvider : MainAPI() {
         val originalPlaylistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
         val headers = authorizedApiHeaders()
 
-        // 1. Jalankan Proxy Server jika belum berjalan
         if (proxyServer == null) {
             try {
                 proxyServer = ServerSocket()
@@ -320,12 +344,10 @@ class AbemaVodProvider : MainAPI() {
                                     val path = requestLine.split(" ")[1]
                                     val output = client.getOutputStream()
 
-                                    // Baca dan abaikan header dari client
                                     var line = input.readLine()
                                     while (line != null && line.isNotEmpty()) line = input.readLine()
 
                                     if (path.startsWith("/playlist")) {
-                                        // Tangani Master & Variant Playlist
                                         val urlParam = path.substringAfter("url=", "")
                                         val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
                                         
@@ -339,11 +361,9 @@ class AbemaVodProvider : MainAPI() {
                                         
                                         for (l in text.lines()) {
                                             if (l.startsWith("#EXT-X-KEY")) {
-                                                // Ganti URI kunci
                                                 val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
                                                 val ticket = ticketRegex.find(l)?.groupValues?.get(1)
                                                 if (ticket != null) {
-                                                    // PERBAIKAN: Bungkus fungsi suspend dengan runBlocking
                                                     val keyBytes = runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket) }
                                                     val sessionId = UUID.randomUUID().toString()
                                                     keyStore[sessionId] = keyBytes
@@ -353,7 +373,6 @@ class AbemaVodProvider : MainAPI() {
                                                     rewritten.append(l).append("\n")
                                                 }
                                             } else if (isNextVariant) {
-                                                // Ini adalah URL playlist resolusi
                                                 val absoluteUrl = URL(URL(targetUrl), l.trim()).toString()
                                                 val encoded = URLEncoder.encode(absoluteUrl, "UTF-8")
                                                 rewritten.append("http://127.0.0.1:$proxyPort/playlist?url=$encoded\n")
@@ -362,7 +381,6 @@ class AbemaVodProvider : MainAPI() {
                                                 rewritten.append(l).append("\n")
                                                 isNextVariant = true
                                             } else if (!l.startsWith("#") && l.trim().isNotEmpty()) {
-                                                // Ini adalah URL segmen video (.ts)
                                                 val absoluteUrl = URL(URL(targetUrl), l.trim()).toString()
                                                 val encoded = URLEncoder.encode(absoluteUrl, "UTF-8")
                                                 rewritten.append("http://127.0.0.1:$proxyPort/segment?url=$encoded\n")
@@ -423,7 +441,6 @@ class AbemaVodProvider : MainAPI() {
             }
         }
 
-        // 2. Kirim URL Proxy Utama ke ExoPlayer
         val encodedUrl = URLEncoder.encode(originalPlaylistUrl, "UTF-8")
         val proxyUrl = "http://127.0.0.1:$proxyPort/playlist?url=$encodedUrl"
         
