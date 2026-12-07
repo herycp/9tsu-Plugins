@@ -191,7 +191,7 @@ class AbemaVodProvider : MainAPI() {
 
                 genreIdMap[gname] = gid
                 val cacheKey = "$gid|$gname"
-                val (cards, nextCursor) = fetchGenreCards(gid, headers, limit = 20, startCursor = null)
+                val (cards, nextCursor) = fetchGenreCards(gid, headers, limit = 10, startCursor = null)
                 genreNextCursor[cacheKey] = nextCursor ?: ""
 
                 val searchItems = cards.mapNotNull { card ->
@@ -213,7 +213,7 @@ class AbemaVodProvider : MainAPI() {
         val cursor = if (page == 1) null else genreNextCursor[cacheKey]?.takeIf { it.isNotEmpty() }
         if (page > 1 && cursor == null) return newHomePageResponse(emptyList(), hasNext = false)
 
-        val (cards, nextCursor) = fetchGenreCards(genreId, headers, limit = 20, startCursor = cursor)
+        val (cards, nextCursor) = fetchGenreCards(genreId, headers, limit = 10, startCursor = cursor)
         genreNextCursor[cacheKey] = nextCursor ?: ""
 
         val searchItems = cards.mapNotNull { card ->
@@ -318,7 +318,7 @@ class AbemaVodProvider : MainAPI() {
                         val gid = grp.id?.trim().orEmpty()
                         if (gid.isEmpty()) continue
                         val grpResp = runCatching {
-                            app.get("$apiBase/v1/contentlist/episodeGroups/$gid/contents", params = mapOf("seasonId" to sid, "limit" to "50", "includes" to "liveEvent.slot", "offset" to "0"), headers = headers, timeout = 20).parsedSafe<EpisodeGroupContentsResponse>()
+                            app.get("$apiBase/v1/contentlist/episodeGroups/$gid/contents", params = mapOf("seasonId" to sid, "limit" to "150", "includes" to "liveEvent.slot", "offset" to "0"), headers = headers, timeout = 20).parsedSafe<EpisodeGroupContentsResponse>()
                         }.getOrNull()
 
                         for (entry in grpResp?.episodeGroupContents.orEmpty()) {
@@ -340,7 +340,7 @@ class AbemaVodProvider : MainAPI() {
                     }
                 } else {
                     val progResp = runCatching {
-                        app.get("$apiBase/v1/video/series/$seriesId/programs", params = mapOf("seasonId" to sid, "limit" to "50", "order" to "seq", "offset" to "0"), headers = headers, timeout = 20).parsedSafe<SeriesProgramsResponse>()
+                        app.get("$apiBase/v1/video/series/$seriesId/programs", params = mapOf("seasonId" to sid, "limit" to "150", "order" to "seq", "offset" to "0"), headers = headers, timeout = 20).parsedSafe<SeriesProgramsResponse>()
                     }.getOrNull()
 
                     for (entry in progResp?.programs.orEmpty()) {
@@ -361,7 +361,7 @@ class AbemaVodProvider : MainAPI() {
             }
         } else {
             val progResp = runCatching {
-                app.get("$apiBase/v1/video/series/$seriesId/programs", params = mapOf("limit" to "50", "order" to "seq", "offset" to "0"), headers = headers, timeout = 20).parsedSafe<SeriesProgramsResponse>()
+                app.get("$apiBase/v1/video/series/$seriesId/programs", params = mapOf("limit" to "150", "order" to "seq", "offset" to "0"), headers = headers, timeout = 20).parsedSafe<SeriesProgramsResponse>()
             }.getOrNull()
 
             for (entry in progResp?.programs.orEmpty()) {
@@ -400,7 +400,7 @@ class AbemaVodProvider : MainAPI() {
 
         // --- METODE 1: DASH CLEARKEY ---
         try {
-            val mpdUrl = "$vodCdnBase/program/$episodeId/playlist.mpd"
+            val mpdUrl = "$vodCdnBase/program/$episodeId/manifest.mpd"
             Log.d(TAG, "[DASH] Fetching MPD: $mpdUrl")
             val mpdResp = app.get(mpdUrl, headers = headers).text
             Log.d(TAG, "[DASH] MPD length=${mpdResp.length}, contains default_KID=${mpdResp.contains("default_KID")}")
