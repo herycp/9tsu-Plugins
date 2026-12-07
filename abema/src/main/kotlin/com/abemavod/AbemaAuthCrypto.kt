@@ -23,7 +23,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 object AbemaAuthCrypto {
-    private const val API_BASE = "https://api.abema.io"
+    private const val API_BASE = "https://api.p-c3-e.abema-tv.com"
     private const val LICENSE_URL = "https://license.abema.io/abematv-hls"
     private const val TAG = "AbemaCrypto"
 
@@ -262,12 +262,11 @@ object AbemaAuthCrypto {
         val resp = app.get(
             url = "$API_BASE/v1/media/token",
             params = mapOf(
-                "osName" to "android",
-                "osVersion" to "6.0.1",
-                "osLang" to "ja_JP",
+                "osName" to "pc",
+                "osVersion" to "1.0.0",
+                "osLand" to "ja",
                 "osTimezone" to "Asia/Tokyo",
-                "appId" to "tv.abema",
-                "appVersion" to "3.27.1",
+                "appVersion" to "v25.1009.2",
             ),
             headers = mapOf(
                 "Authorization" to "bearer $uToken",
