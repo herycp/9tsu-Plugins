@@ -211,7 +211,7 @@ class AbemaVodProvider : MainAPI() {
     private data class ProgramEntry(
         @JsonProperty("id") val id: String? = null,
         @JsonProperty("episode") val episode: EpisodeMetaItem? = null,
-        @JsonIgnoreProperties(ignoreUnknown = true) val video: VideoMetaItem? = null,
+        @JsonProperty("video") val video: VideoMetaItem? = null,
         @JsonProperty("terms") val terms: List<TermItem> = emptyList(),
         @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
     )
@@ -253,8 +253,7 @@ class AbemaVodProvider : MainAPI() {
             val pageItems = genres.map { item ->
                 MainPageData(
                     name = item.name!!.trim(),
-                    data = item.id!!.trim(),
-                    horizontalLayout = false
+                    data = item.id!!.trim()
                 )
             }
             dynamicMainPageList.clear()
