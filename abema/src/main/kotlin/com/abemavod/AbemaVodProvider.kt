@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ShowStatus
@@ -25,6 +26,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.runBlocking
+import java.io.BufferedOutputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -38,6 +40,7 @@ import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 class AbemaVodProvider : MainAPI() {
@@ -47,7 +50,8 @@ class AbemaVodProvider : MainAPI() {
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.TvSeries, TvType.Anime)
 
-    override var mainPage: List<Pair<String, String>> = emptyList()
+    override val mainPage: List<MainPageData>
+        get() = dynamicMainPageList.toList()
 
     private val apiBase = "https://api.abema.io"
     private val vodCdnBase = "https://vod-abematv.akamaized.net"
@@ -81,7 +85,7 @@ class AbemaVodProvider : MainAPI() {
     // --- Paginasi Variables ---
     companion object {
         private val genreNextCursor = ConcurrentHashMap<String, String>()
-        private val cachedMainPage = ConcurrentHashMap<String, String>()
+        private val dynamicMainPageList = CopyOnWriteArrayList<MainPageData>()
     }
 
     private data class SessionEntry(
@@ -246,10 +250,15 @@ class AbemaVodProvider : MainAPI() {
         }
 
         if (genres.isNotEmpty()) {
-            val pairs = genres.map { it.id!!.trim() to it.name!!.trim() }
-            mainPage = pairs
-            cachedMainPage.clear()
-            pairs.forEach { (id, name) -> cachedMainPage[id] = name }
+            val pageItems = genres.map { item ->
+                MainPageData(
+                    name = item.name!!.trim(),
+                    data = item.id!!.trim(),
+                    horizontalLayout = false
+                )
+            }
+            dynamicMainPageList.clear()
+            dynamicMainPageList.addAll(pageItems)
         }
 
         return genres
@@ -341,7 +350,7 @@ class AbemaVodProvider : MainAPI() {
 
         val genreName = request.name.trim()
         val genreId = request.data.trim().ifEmpty {
-            cachedMainPage.entries.find { it.value == genreName }?.key
+            dynamicMainPageList.find { it.name == genreName }?.data
                 ?: ensureGenresLoaded(headers).find { it.name?.trim() == genreName }?.id?.trim()
                 ?: return newHomePageResponse(emptyList(), hasNext = false)
         }
@@ -739,7 +748,7 @@ class AbemaVodProvider : MainAPI() {
 
                 val method = parts[0].uppercase()
                 val path = parts[1]
-                val output = socket.getOutputStream().bufferedOutputStream()
+                val output = BufferedOutputStream(socket.getOutputStream())
 
                 while (true) {
                     val headerLine = rawInput.readLine()
