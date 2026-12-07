@@ -59,9 +59,11 @@ class AbemaVodProvider : MainAPI() {
     private val keyStore = ConcurrentHashMap<String, ByteArray>()
     private val executor = Executors.newFixedThreadPool(10)
 
-    // --- Paginasi Variables ---
-    private val genreIdMap = ConcurrentHashMap<String, String>() 
-    private val genreNextCursor = ConcurrentHashMap<String, String>()
+    // --- Paginasi Variables (Ubah ke companion object agar tidak hilang saat halaman direload) ---
+    companion object {
+        private val genreIdMap = ConcurrentHashMap<String, String>() 
+        private val genreNextCursor = ConcurrentHashMap<String, String>()
+    }
 
     // --- Data Classes ---
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -160,8 +162,17 @@ class AbemaVodProvider : MainAPI() {
 
     // --- PAGINASI BERANDA & KATEGORI ---
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        Log.d(TAG, "getMainPage dipanggil: page=$page, name='${request.name}', data='${request.data}'")
+
         val headers = authorizedApiHeaders()
         val sections = mutableListOf<HomePageList>()
+
+        // Dapatkan daftar genre dulu untuk memetakan nama ke ID
+        val genresResp = runCatching {
+            app.get("$apiBase/v1/video/genres", params = mapOf("subscriptionType" to "basic", "device" to "web", "genreStructured" to "true"), headers = headers, timeout = 20).parsedSafe<GenresResponse>()
+        }.getOrNull()
+
+        if (genresResp == null || genresResp.genres.isEmpty()) return newHomePageResponse(emptyList(), hasNext = false)
 
         // 1. HALAMAN UTAMA (Daftar SEMUA Kategori)
         if (request.name.isNullOrBlank()) {
@@ -169,13 +180,6 @@ class AbemaVodProvider : MainAPI() {
 
             Log.d(TAG, "=== MEMUAT HALAMAN UTAMA (SEMUA KATEGORI) ===")
             
-            val genresResp = runCatching {
-                app.get("$apiBase/v1/video/genres", params = mapOf("subscriptionType" to "basic", "device" to "web", "genreStructured" to "true"), headers = headers, timeout = 20).parsedSafe<GenresResponse>()
-            }.getOrNull()
-
-            if (genresResp == null || genresResp.genres.isEmpty()) return newHomePageResponse(emptyList(), hasNext = false)
-
-            // Loop SEMUA kategori
             for (genre in genresResp.genres) {
                 val gid = genre.id?.trim().orEmpty()
                 val gname = genre.name?.trim().orEmpty()
@@ -183,7 +187,6 @@ class AbemaVodProvider : MainAPI() {
 
                 genreIdMap[gname] = gid
                 
-                // Menggunakan fungsi Single Page (Hanya 1x Request)
                 val (cards, nextCursor) = fetchSinglePageGenre(gid, headers, null)
                 
                 Log.d(TAG, "Kategori '$gname' memuat ${cards.size} item. Cursor next: ${nextCursor ?: "HABIS"}")
@@ -207,7 +210,10 @@ class AbemaVodProvider : MainAPI() {
 
         // 2. HALAMAN VIEW ALL (Paginasi / Scroll ke bawah)
         val genreName = request.name
-        val genreId = genreIdMap[genreName] ?: return newHomePageResponse(emptyList(), hasNext = false)
+        
+        // Cari ID langsung dari API, bukan dari Map (agar lebih aman jika map ter-reset)
+        val genreId = genresResp.genres.find { it.name == genreName }?.id 
+            ?: return newHomePageResponse(emptyList(), hasNext = false)
 
         Log.d(TAG, "=== VIEW ALL KATEGORI: '$genreName' (Halaman: $page) ===")
 
@@ -240,7 +246,7 @@ class AbemaVodProvider : MainAPI() {
         return newHomePageResponse(list = sections, hasNext = hasNext)
     }
 
-    // --- PENCARIAN (Tidak diubah sesuai permintaan) ---
+    // --- PENCARIAN ---
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
