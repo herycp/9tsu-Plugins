@@ -17,10 +17,13 @@ import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.utils.DRMType
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import java.util.Base64
 
 class AbemaVodProvider : MainAPI() {
     override var mainUrl = "https://abema.tv"
@@ -139,14 +142,12 @@ class AbemaVodProvider : MainAPI() {
     )
 
     private suspend fun authorizedApiHeaders(): Map<String, String> {
-        println("AbemaDebug: Meminta token otentikasi...")
         val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
-        if (token.isNullOrBlank()) {
-            println("AbemaDebug: [ERROR] GAGAL mendapatkan token Abema!")
-            return defaultHeaders
+        return if (!token.isNullOrBlank()) {
+            defaultHeaders + ("Authorization" to "bearer $token")
+        } else {
+            defaultHeaders
         }
-        println("AbemaDebug: Token berhasil didapatkan (Panjang: ${token.length})")
-        return defaultHeaders + ("Authorization" to "bearer $token")
     }
 
     private suspend fun fetchGenreCards(
@@ -197,7 +198,6 @@ class AbemaVodProvider : MainAPI() {
         val headers = authorizedApiHeaders()
         val sections = mutableListOf<HomePageList>()
 
-        println("AbemaDebug: Mengambil daftar genre...")
         val genresResp = runCatching {
             app.get(
                 "$apiBase/v1/video/genres",
@@ -212,18 +212,15 @@ class AbemaVodProvider : MainAPI() {
         }.getOrNull()
 
         if (genresResp == null || genresResp.genres.isEmpty()) {
-            println("AbemaDebug: [ERROR] Gagal memuat genre atau genre kosong.")
             return newHomePageResponse(emptyList(), hasNext = false)
         }
 
-        println("AbemaDebug: Berhasil memuat ${genresResp.genres.size} genre. Memproses 5 genre pertama...")
-        
+        // Ambil 5 genre pertama
         for (genre in genresResp.genres.take(5)) {
             val gid = genre.id?.trim().orEmpty()
             val gname = genre.name?.trim().orEmpty()
             if (gid.isEmpty() || gname.isEmpty()) continue
 
-            println("AbemaDebug: Memproses genre '$gname' (ID: $gid)")
             val cards = fetchGenreCards(gid, headers, limit = 20)
             
             val searchItems = cards.mapNotNull { card ->
@@ -241,7 +238,6 @@ class AbemaVodProvider : MainAPI() {
             }
 
             if (searchItems.isNotEmpty()) {
-                println("AbemaDebug: Genre '$gname' menambahkan ${searchItems.size} item.")
                 sections.add(
                     HomePageList(
                         name = gname,
@@ -395,7 +391,10 @@ class AbemaVodProvider : MainAPI() {
     }
 
     override suspend fun loadLinks(
-        data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val episodeId = data.substringAfter("/video/episode/").substringBefore("?").substringBefore("/").trim()
         if (episodeId.isEmpty()) return false
@@ -403,13 +402,73 @@ class AbemaVodProvider : MainAPI() {
         val playlistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
         val headers = authorizedApiHeaders()
 
-        callback(
-            newExtractorLink(source = this.name, name = "${this.name} HLS", url = playlistUrl, type = ExtractorLinkType.M3U8) {
+        try {
+            println("AbemaDebug: Mengambil playlist m3u8...")
+            val playlistText = app.get(playlistUrl, headers = headers).text
+
+            // Cari URI="abematv-license://TIKET"
+            val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
+            val ticket = ticketRegex.find(playlistText)?.groupValues?.get(1)
+
+            if (ticket.isNullOrBlank()) {
+                println("AbemaDebug: Tiket tidak ditemukan, menganggap video tidak terenkripsi.")
+                callback(newExtractorLink(
+                    source = this.name,
+                    name = "${this.name} HLS",
+                    url = playlistUrl,
+                    type = ExtractorLinkType.M3U8,
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.headers = headers
+                    this.quality = Qualities.Unknown.value
+                })
+                return true
+            }
+
+            println("AbemaDebug: Tiket ditemukan. Membongkar kunci video...")
+            // Bongkar tiket menjadi kunci video (16 bytes)
+            val decryptedKeyBytes = AbemaAuthCrypto.decryptLicenseKey(ticket)
+            
+            // Ubah kunci ke format Base64 URL-Safe (standar ClearKey)
+            val decryptedKeyB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(decryptedKeyBytes)
+            println("AbemaDebug: Kunci berhasil dibongkar: $decryptedKeyB64")
+
+            // KID (Key ID) untuk Abema bisa menggunakan dummy (16 byte berisi nol)
+            val dummyKid = "AAAAAAAAAAAAAAAAAAAAAA"
+            
+            // Kirim ke ExoPlayer menggunakan metode ClearKey
+            callback(
+                newDrmExtractorLink(
+                    name = this.name,
+                    url = playlistUrl,
+                    type = ExtractorLinkType.M3U8,
+                    drmType = DRMType.CLEARKEY,
+                    kid = dummyKid,
+                    key = decryptedKeyB64
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.headers = headers
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+            println("AbemaDebug: Link ClearKey berhasil dikirim ke player.")
+            return true
+
+        } catch (e: Exception) {
+            println("AbemaDebug: [ERROR] Gagal memproses video: ${e.message}")
+            e.printStackTrace()
+            // Fallback jika gagal, coba putar tanpa dekripsi (siapa tahu server mengizinkan)
+            callback(newExtractorLink(
+                source = this.name,
+                name = "${this.name} HLS (Fallback)",
+                url = playlistUrl,
+                type = ExtractorLinkType.M3U8,
+            ) {
                 this.referer = "$mainUrl/"
                 this.headers = headers
                 this.quality = Qualities.Unknown.value
-            }
-        )
-        return true
+            })
+            return true
+        }
     }
 }
