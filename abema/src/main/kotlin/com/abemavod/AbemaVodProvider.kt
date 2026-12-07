@@ -585,10 +585,10 @@ class AbemaVodProvider : MainAPI() {
             val kidMatch = """default_KID="([^"]+)"""".toRegex().find(mpdResp)
 
             if (kidMatch != null) {
-                val kidStr = kidMatch.groupValues[1].replace("-", "")
+                val rawDefaultKid = kidMatch.groupValues[1].trim()
+                val kidStr = rawDefaultKid.replace("-", "")
                 if (kidStr.length == 32) {
-                    val kidB64 = Base64.getUrlEncoder().withoutPadding()
-                        .encodeToString(AbemaAuthCrypto.hexToBytes(kidStr))
+                    val kidB64 = AbemaAuthCrypto.kidToBase64Url(rawDefaultKid)
 
                     val mediaToken = AbemaAuthCrypto.getMediaToken()
                     val licenseUrl =
@@ -612,36 +612,36 @@ class AbemaVodProvider : MainAPI() {
                     if (keysNode != null && keysNode.isArray && keysNode.size() > 0) {
                         val keyObj = keysNode.get(0)
                         val kVal = keyObj.get("k")?.asText().orEmpty()
-                        val kidVal = keyObj.get("kid")?.asText().orEmpty().ifBlank { kidB64 }
+                        val rawRespKid = keyObj.get("kid")?.asText().orEmpty().ifBlank { rawDefaultKid }
+                        val kidB64Url = AbemaAuthCrypto.kidToBase64Url(rawRespKid)
 
-                        val decryptedBytes: ByteArray? = if (kVal.count { it == '.' } >= 2) {
+                        val keyB64Url: String? = if (kVal.count { it == '.' } >= 2) {
                             val parts = kVal.split(".")
                             val kSlice = parts[0]
                             val ySlice = parts[1]
                             val hashIv = parts.last()
+                            AbemaAuthCrypto.ensureUserToken()
                             val memberId = AbemaAuthCrypto.getMemberId()
-                            if (memberId != null) {
-                                val derivedY = AbemaAuthCrypto.getYKey(kidVal, memberId, ySlice)
+                            if (!memberId.isNullOrBlank()) {
+                                val derivedY = AbemaAuthCrypto.getYKey(rawRespKid, memberId, ySlice)
                                 val rawDec = AbemaAuthCrypto.aesDecryptBytes(
                                     hashIv,
                                     derivedY,
                                     AbemaAuthCrypto.decodeBase58(kSlice),
                                 )
                                 Log.d(TAG, "[DASH] Decrypted hex=${AbemaAuthCrypto.bytesToHex(rawDec)} (len=${rawDec.size})")
-                                rawDec
+                                AbemaAuthCrypto.normalizeKeyToB64Url(rawDec)
                             } else {
                                 null
                             }
                         } else if (kVal.isNotBlank()) {
-                            AbemaAuthCrypto.decodeKeyString(kVal)
+                            AbemaAuthCrypto.normalizeToB64UrlString(kVal)
                         } else {
                             null
                         }
 
-                        if (decryptedBytes != null && decryptedBytes.size == 16) {
-                            val keyB64Url = Base64.getUrlEncoder().withoutPadding()
-                                .encodeToString(decryptedBytes)
-                            val jwkUri = buildClearKeyDataUri(kidVal, keyB64Url)
+                        if (!keyB64Url.isNullOrBlank()) {
+                            val jwkUri = buildClearKeyDataUri(kidB64Url, keyB64Url)
 
                             callback(
                                 newDrmExtractorLink(

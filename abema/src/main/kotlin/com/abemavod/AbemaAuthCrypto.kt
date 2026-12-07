@@ -93,6 +93,46 @@ object AbemaAuthCrypto {
     fun b64UrlNoPad(input: ByteArray): String =
         Base64.encodeToString(input, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 
+    fun kidToBase64Url(kid: String): String {
+        val cleaned = kid.trim().replace("-", "")
+        if (cleaned.length == 32 && cleaned.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+            return b64UrlNoPad(hexToBytes(cleaned))
+        }
+        return normalizeToB64UrlString(kid.trim())
+    }
+
+    fun normalizeToB64UrlString(rawVal: String): String {
+        val s = rawVal.trim()
+        if (s.length == 32 && s.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+            return b64UrlNoPad(hexToBytes(s))
+        }
+        val stdBase64 = s.replace('-', '+').replace('_', '/')
+        val paddedLen = ((stdBase64.length + 3) / 4) * 4
+        val padded = stdBase64.padEnd(paddedLen, '=')
+        return runCatching {
+            val decoded = Base64.decode(padded, Base64.DEFAULT)
+            if (decoded.isNotEmpty()) b64UrlNoPad(decoded) else s.trimEnd('=')
+        }.getOrElse {
+            s.trimEnd('=')
+        }
+    }
+
+    fun normalizeKeyToB64Url(rawDec: ByteArray): String? {
+        if (rawDec.isEmpty()) return null
+        if (rawDec.size == 16) {
+            return b64UrlNoPad(rawDec)
+        }
+        val text = String(rawDec, StandardCharsets.UTF_8).trim()
+        if (text.isNotEmpty() && !text.startsWith("[Padding error")) {
+            if (text.length == 32 && text.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+                return b64UrlNoPad(hexToBytes(text))
+            }
+            val normalized = normalizeToB64UrlString(text)
+            if (normalized.isNotBlank()) return normalized
+        }
+        return null
+    }
+
     private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(key, "HmacSHA256"))
