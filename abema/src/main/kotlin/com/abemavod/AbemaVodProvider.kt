@@ -2,6 +2,7 @@ package com.abemavod
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -50,15 +51,15 @@ class AbemaVodProvider : MainAPI() {
         "Referer" to "https://abema.tv/",
     )
 
-    // --- Variabel Global Proxy ---
+    // --- Proxy Variables ---
     private var proxyServer: ServerSocket? = null
     private var proxyPort: Int = -1
     private val keyStore = ConcurrentHashMap<String, ByteArray>()
     private val executor = Executors.newFixedThreadPool(10)
 
-    // --- Variabel untuk Paginasi Kategori (View All) ---
-    private val genreIdMap = ConcurrentHashMap<String, String>() // Nama -> ID Genre
-    private val genreNextCursor = ConcurrentHashMap<String, String>() // Nama -> Cursor Next Page
+    // --- Paginasi Variables ---
+    private val genreIdMap = ConcurrentHashMap<String, String>() 
+    private val genreNextCursor = ConcurrentHashMap<String, String>()
 
     // --- Data Classes ---
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -88,7 +89,7 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("seriesId") val seriesId: String? = null,
         @JsonProperty("title") val title: String? = null,
         @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
-        @JsonProperty("thumbPortraitComponent") val thumbPortraitComponent: ThumbComponent? = null, // Tambahan untuk poster portrait
+        @JsonProperty("thumbPortraitComponent") val thumbPortraitComponent: ThumbComponent? = null,
     )
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class FeatureCardsResponse(
@@ -133,7 +134,7 @@ class AbemaVodProvider : MainAPI() {
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class EpisodeGroupContentsResponse(@JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList())
 
-    // --- Helper Functions ---
+
     private suspend fun authorizedApiHeaders(): Map<String, String> {
         val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
         return if (!token.isNullOrBlank()) defaultHeaders + ("Authorization" to "bearer $token") else defaultHeaders
@@ -142,16 +143,26 @@ class AbemaVodProvider : MainAPI() {
     private suspend fun fetchGenreCards(
         genreId: String, 
         headers: Map<String, String>, 
-        limit: Int = 20,
+        limit: Int = 30, // Limit default diubah ke 30
         startCursor: String? = null
     ): Pair<List<CardItem>, String?> {
         val allCards = mutableListOf<CardItem>()
         var next: String? = startCursor
         var finished = false
+        
+        println("AbemaDebug [Paginasi]: Memulai fetchGenreCards untuk ID '$genreId' dengan Cursor Awal: ${startCursor ?: "NULL"}")
 
         while (!finished && allCards.size < limit) {
-            val params = mutableMapOf("limit" to (limit - allCards.size).coerceAtLeast(1).toString(), "onlyFree" to "true", "device" to "web")
-            next?.let { params["next"] = it }
+            // onlyFree diubah menjadi "false"
+            val params = mutableMapOf("limit" to (limit - allCards.size).coerceAtLeast(1).toString(), "onlyFree" to "false", "device" to "web")
+            
+            // LOGGING: Cek apakah parameter next masuk ke URL request
+            if (next != null) {
+                println("AbemaDebug [Paginasi]: Request API -> Menggunakan parameter next='$next'")
+                params["next"] = next
+            } else {
+                println("AbemaDebug [Paginasi]: Request API -> Tanpa parameter next (Halaman Pertama)")
+            }
             
             val resp = runCatching { 
                 app.get("$apiBase/v1/video/featureGenres/$genreId/cards", params = params, headers = headers, timeout = 20).parsedSafe<FeatureCardsResponse>() 
@@ -159,11 +170,16 @@ class AbemaVodProvider : MainAPI() {
 
             val cards = resp?.cards.orEmpty()
             if (cards.isEmpty()) {
+                println("AbemaDebug [Paginasi]: Respons kosong. Menghentikan loop.")
                 finished = true
                 next = null
             } else {
                 allCards.addAll(cards)
                 val n = resp?.paging?.next
+                
+                // LOGGING: Cek cursor next yang dikembalikan server
+                println("AbemaDebug [Paginasi]: Dapat ${cards.size} kartu. Cursor 'next' baru dari server: ${n ?: "NULL (Habis)"}")
+                
                 if (n.isNullOrBlank() || n == next) {
                     finished = true
                     next = null
@@ -172,6 +188,7 @@ class AbemaVodProvider : MainAPI() {
                 }
             }
         }
+        println("AbemaDebug [Paginasi]: Selesai fetch. Total kartu: ${allCards.size}. Cursor untuk halaman selanjutnya: ${next ?: "Tidak ada"}")
         return Pair(allCards.take(limit), next)
     }
 
@@ -180,25 +197,29 @@ class AbemaVodProvider : MainAPI() {
         val headers = authorizedApiHeaders()
         val sections = mutableListOf<HomePageList>()
 
-        // 1. HALAMAN UTAMA (request.name kosong)
+        // 1. HALAMAN UTAMA
         if (request.name.isNullOrBlank()) {
             if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
 
+            println("AbemaDebug [Paginasi]: Memuat Halaman Utama (Semua Kategori)")
+            
             val genresResp = runCatching {
                 app.get("$apiBase/v1/video/genres", params = mapOf("subscriptionType" to "basic", "device" to "web", "genreStructured" to "true"), headers = headers, timeout = 20).parsedSafe<GenresResponse>()
             }.getOrNull()
 
             if (genresResp == null || genresResp.genres.isEmpty()) return newHomePageResponse(emptyList(), hasNext = false)
 
-            // Muat semua kategori
             for (genre in genresResp.genres) {
                 val gid = genre.id?.trim().orEmpty()
                 val gname = genre.name?.trim().orEmpty()
                 if (gid.isEmpty() || gname.isEmpty()) continue
 
                 genreIdMap[gname] = gid
-
-                val (cards, nextCursor) = fetchGenreCards(gid, headers, limit = 20, startCursor = null)
+                // Limit diubah ke 30
+                val (cards, nextCursor) = fetchGenreCards(gid, headers, limit = 30, startCursor = null)
+                
+                // LOGGING: Menyimpan cursor ke memori
+                println("AbemaDebug [Paginasi]: Menyimpan cursor untuk kategori '$gname' = '${nextCursor ?: ""}'")
                 genreNextCursor[gname] = nextCursor ?: "" 
 
                 val searchItems = cards.mapNotNull { card ->
@@ -206,7 +227,6 @@ class AbemaVodProvider : MainAPI() {
                     val title = card.title?.trim().orEmpty()
                     if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
                     newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
-                        // PRIORITASKAN POSTER PORTRAIT
                         this.posterUrl = card.thumbPortraitComponent?.toUrl() ?: card.thumbComponent?.toUrl()
                     }
                 }
@@ -218,14 +238,28 @@ class AbemaVodProvider : MainAPI() {
             return newHomePageResponse(list = sections, hasNext = false)
         }
 
-        // 2. HALAMAN VIEW ALL (request.name ada)
+        // 2. HALAMAN VIEW ALL (Paginasi / Scroll)
         val genreName = request.name
         val genreId = genreIdMap[genreName] ?: return newHomePageResponse(emptyList(), hasNext = false)
 
-        val cursor = if (page == 1) null else genreNextCursor[genreName]?.takeIf { it.isNotEmpty() }
-        if (page > 1 && cursor == null) return newHomePageResponse(emptyList(), hasNext = false)
+        // LOGGING: Memeriksa halaman yang diminta
+        println("AbemaDebug [Paginasi]: Request View All untuk '$genreName' di Halaman $page")
 
-        val (cards, nextCursor) = fetchGenreCards(genreId, headers, limit = 20, startCursor = cursor)
+        val cursor = if (page == 1) null else genreNextCursor[genreName]?.takeIf { it.isNotEmpty() }
+        
+        // LOGGING: Cek apakah cursor ditemukan
+        println("AbemaDebug [Paginasi]: Cursor yang akan digunakan: ${cursor ?: "NULL (Halaman Habis/Error)"}")
+        
+        if (page > 1 && cursor == null) {
+            println("AbemaDebug [Paginasi]: Tidak ada cursor untuk halaman $page. Menghentikan load.")
+            return newHomePageResponse(emptyList(), hasNext = false)
+        }
+
+        // Limit diubah ke 30
+        val (cards, nextCursor) = fetchGenreCards(genreId, headers, limit = 30, startCursor = cursor)
+        
+        // LOGGING: Menyimpan cursor baru hasil request
+        println("AbemaDebug [Paginasi]: Memperbarui cursor untuk '$genreName' = '${nextCursor ?: ""}'")
         genreNextCursor[genreName] = nextCursor ?: ""
 
         val searchItems = cards.mapNotNull { card ->
@@ -243,42 +277,90 @@ class AbemaVodProvider : MainAPI() {
         return newHomePageResponse(list = sections, hasNext = hasNext)
     }
 
-    // --- PENCARIAN (SEARCH) ---
+    // --- PENCARIAN ---
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
         val headers = authorizedApiHeaders()
         
-        // Perbaikan URL dan parameter search
-        val resp = runCatching {
+        val rawJson = runCatching {
             app.get(
-                "$apiBase/v1/search", 
-                params = mapOf(
-                    "q" to q, 
-                    "limit" to "50",
-                    "device" to "web", 
-                    "appVersion" to "5.55.0"
-                ), 
-                headers = headers, 
-                timeout = 20
-            ).parsedSafe<FeatureCardsResponse>()
+                "$apiBase/v1/search/modules", 
+                params = mapOf("query" to q, "device" to "WEB", "itemLimit" to "20"), 
+                headers = headers, timeout = 20
+            ).text
         }.getOrNull()
 
-        return resp?.cards.orEmpty().mapNotNull { card ->
-            val sid = card.seriesId?.trim().orEmpty()
-            val title = card.title?.trim().orEmpty()
-            if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
-            newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
-                this.posterUrl = card.thumbPortraitComponent?.toUrl() ?: card.thumbComponent?.toUrl()
+        if (rawJson.isNullOrBlank()) return emptyList()
+
+        val results = mutableListOf<SearchResponse>()
+        try {
+            val rootNode = ObjectMapper().readTree(rawJson)
+            val modules = rootNode.get("modules")
+            
+            if (modules != null && modules.isArray) {
+                for (module in modules) {
+                    if (module.get("id")?.asText() == "package") {
+                        val resultsNode = module.get("items")?.get("content")?.get("results")
+                        if (resultsNode != null && resultsNode.isArray) {
+                            for (result in resultsNode) {
+                                val contentData = result.get("contentData")
+                                if (contentData != null) {
+                                    // Kasus 1: videoSeries
+                                    if (contentData.has("videoSeries")) {
+                                        val vs = contentData.get("videoSeries")
+                                        val title = vs.get("title")?.asText() ?: "Unknown"
+                                        val seriesId = result.get("contentId")?.asText() ?: ""
+                                        val poster = parseThumbNode(vs.get("thumbnailPortrait"))
+                                        
+                                        if (seriesId.isNotEmpty()) {
+                                            results.add(newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$seriesId", type = TvType.TvSeries) {
+                                                this.posterUrl = poster
+                                            })
+                                        }
+                                    }
+                                    // Kasus 2: videoSeason
+                                    else if (contentData.has("videoSeason")) {
+                                        val vs = contentData.get("videoSeason")
+                                        val title = vs.get("title")?.asText() ?: "Unknown"
+                                        val seriesId = vs.get("seriesId")?.asText() ?: ""
+                                        val contentId = result.get("contentId")?.asText() ?: ""
+                                        val poster = parseThumbNode(vs.get("thumbnailPortrait"))
+                                        
+                                        if (seriesId.isNotEmpty() && contentId.isNotEmpty()) {
+                                            results.add(newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$seriesId/$contentId", type = TvType.TvSeries) {
+                                                this.posterUrl = poster
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        }.distinctBy { it.url }
+        } catch (e: Exception) {
+            println("AbemaDebug: Error parsing search JSON - ${e.message}")
+        }
+
+        return results.distinctBy { it.url }
+    }
+
+    private fun parseThumbNode(node: com.fasterxml.jackson.databind.JsonNode?): String? {
+        if (node == null) return null
+        val prefix = node.get("urlPrefix")?.asText() ?: return null
+        val filename = node.get("filename")?.asText() ?: return null
+        val query = node.get("query")?.asText() ?: ""
+        return if (query.isNotEmpty()) "$prefix/$filename?$query" else "$prefix/$filename"
     }
 
     private fun ProgramEntry.isFreeVod(): Boolean {
+        // Tetap memfilter VOD gratis (onDemandType == 3) untuk halaman episode
         val termsList = if (video != null && video.terms.isNotEmpty()) video.terms else terms
         return termsList.any { it.onDemandType == 3 }
     }
 
+    // --- LOAD DETAIL ---
     override suspend fun load(url: String): LoadResponse {
         val seriesId = url.substringAfter("/video/title/").substringBefore("?").substringBefore("/").trim()
         val headers = authorizedApiHeaders()
@@ -288,8 +370,10 @@ class AbemaVodProvider : MainAPI() {
         }.getOrNull()
 
         val title = seriesInfo?.title?.takeIf { it.isNotBlank() } ?: seriesId
-        // Prioritas poster portrait untuk halaman detail
-        val poster = seriesInfo?.thumbPortraitComponent?.toUrl() ?: seriesInfo?.thumbComponent?.toUrl()
+        
+        // POSTER DETAIL = LANDSCAPE
+        val posterLandscape = seriesInfo?.thumbComponent?.toUrl() ?: seriesInfo?.thumbPortraitComponent?.toUrl()
+        
         val episodes = mutableListOf<Episode>()
         var epCounter = 1
 
@@ -370,7 +454,7 @@ class AbemaVodProvider : MainAPI() {
 
         return newTvSeriesLoadResponse(name = title, url = "$mainUrl/video/title/$seriesId", type = TvType.TvSeries, episodes = episodes) {
             this.plot = seriesInfo?.content
-            this.posterUrl = poster
+            this.posterUrl = posterLandscape
             this.showStatus = ShowStatus.Completed
         }
     }
