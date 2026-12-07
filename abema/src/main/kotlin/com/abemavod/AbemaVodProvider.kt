@@ -454,15 +454,9 @@ class AbemaVodProvider : MainAPI() {
                                     source = this.name,
                                     name = "${this.name} DASH",
                                     url = mpdUrl,
-                                    referer = "$mainUrl/",
-                                    quality = Qualities.Unknown.value,
                                     type = ExtractorLinkType.DASH,
                                     uuid = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b"),
-                                ) {
-                                    this.kid = kidB64
-                                    this.key = finalKb64
-                                    this.headers = headers
-                                }
+                                )
                             )
                             return true
                         }
