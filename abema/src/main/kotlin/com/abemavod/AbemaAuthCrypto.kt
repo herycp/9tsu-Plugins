@@ -122,18 +122,21 @@ object AbemaAuthCrypto {
 
         println("AbemaCryptoDebug: Mengirim request ke /v1/users")
         println("AbemaCryptoDebug: Device ID: $newDeviceId")
+        println("AbemaCryptoDebug: AKS: $aks")
         
         try {
             val response = app.post(
                 url = "$API_BASE/v1/users",
                 headers = mapOf(
+                    // KUNCI 1: Tambahkan X-Abema-PAT
+                    "X-Abema-PAT" to "web",
                     "Content-Type" to "application/json",
                     "Accept" to "application/json",
                     "Origin" to "https://abema.tv",
                     "Referer" to "https://abema.tv/",
-                    // INI KUNCI UTAMANYA: User-Agent lengkap
                     "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 ),
+                // KUNCI 2: Gunakan json = mapOf agar Cloudstream men-serialisasi dengan benar
                 json = mapOf(
                     "deviceId" to newDeviceId,
                     "applicationKeySecret" to aks,
