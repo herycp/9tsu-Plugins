@@ -1,5 +1,6 @@
 package com.abemavod
 
+import android.util.Base64
 import android.util.Log
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
@@ -19,13 +20,14 @@ import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
-import com.lagradost.cloudstream3.utils.DRMType
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedOutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -33,7 +35,6 @@ import java.net.ServerSocket
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
-import java.util.Base64
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -51,6 +52,8 @@ class AbemaVodProvider : MainAPI() {
     private val vodCdnBase = "https://vod-abematv.akamaized.net"
     private val TAG = "AbemaDash"
 
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept" to "application/json",
@@ -61,6 +64,11 @@ class AbemaVodProvider : MainAPI() {
     // --- PROXY HLS (FALLBACK) ---
     private var proxyServer: ServerSocket? = null
     private var proxyPort: Int = -1
+
+    /** cid (program id) episode yang sedang diputar via proxy HLS —
+     *  dibutuhkan untuk request license key. */
+    @Volatile private var hlsCid: String? = null
+
     private val executor = Executors.newFixedThreadPool(10)
     private val decryptedKeyCache = Collections.synchronizedMap(object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 128
@@ -96,7 +104,7 @@ class AbemaVodProvider : MainAPI() {
     private data class GenresResponse(@JsonProperty("genres") val genres: List<GenreItem> = emptyList())
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class Paging(@JsonProperty("next") val next: String? = null)
-    
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class CardItem(
         @JsonProperty("seriesId") val seriesId: String? = null,
@@ -109,7 +117,7 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("cards") val cards: List<CardItem> = emptyList(),
         @JsonProperty("paging") val paging: Paging? = null,
     )
-    
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class EpisodeGroupItem(@JsonProperty("id") val id: String? = null, @JsonProperty("name") val name: String? = null)
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -118,7 +126,7 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("sequence") val sequence: Int? = null,
         @JsonProperty("episodeGroups") val episodeGroups: List<EpisodeGroupItem> = emptyList(),
     )
-    
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ContentListSeriesResponse(
         @JsonProperty("title") val title: String? = null,
@@ -127,7 +135,7 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("thumbPortraitComponent") val thumbPortraitComponent: ThumbComponent? = null,
         @JsonProperty("seasons") val seasons: List<SeasonItem> = emptyList(),
     )
-    
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class TermItem(@JsonProperty("onDemandType") val onDemandType: Int? = null)
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -147,6 +155,21 @@ class AbemaVodProvider : MainAPI() {
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class EpisodeGroupContentsResponse(@JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList())
 
+    // --- Helpers ---
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim()
+        val out = ByteArray(clean.length / 2)
+        var i = 0
+        while (i < clean.length) {
+            out[i / 2] = ((clean[i].digitToInt(16) shl 4) + clean[i + 1].digitToInt(16)).toByte()
+            i += 2
+        }
+        return out
+    }
+
+    private fun b64Url(bytes: ByteArray): String =
+        Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
     private suspend fun authorizedApiHeaders(): Map<String, String> {
         val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
         return if (!token.isNullOrBlank()) defaultHeaders + ("Authorization" to "bearer $token") else defaultHeaders
@@ -160,8 +183,8 @@ class AbemaVodProvider : MainAPI() {
         while (!finished && allCards.size < limit) {
             val params = mutableMapOf("limit" to "20", "onlyFree" to "false", "device" to "web")
             next?.let { params["next"] = it }
-            val resp = runCatching { 
-                app.get("$apiBase/v1/video/featureGenres/$genreId/cards", params = params, headers = headers, timeout = 20).parsedSafe<FeatureCardsResponse>() 
+            val resp = runCatching {
+                app.get("$apiBase/v1/video/featureGenres/$genreId/cards", params = params, headers = headers, timeout = 20).parsedSafe<FeatureCardsResponse>()
             }.getOrNull()
 
             val cards = resp?.cards.orEmpty()
@@ -199,7 +222,7 @@ class AbemaVodProvider : MainAPI() {
                     val sid = card.seriesId?.trim().orEmpty()
                     val title = card.title?.trim().orEmpty()
                     if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
-                    newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
+                    newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) {
                         this.posterUrl = card.thumbPortraitComponent?.toUrl() ?: card.thumbComponent?.toUrl()
                     }
                 }
@@ -221,7 +244,7 @@ class AbemaVodProvider : MainAPI() {
             val sid = card.seriesId?.trim().orEmpty()
             val title = card.title?.trim().orEmpty()
             if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
-            newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
+            newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) {
                 this.posterUrl = card.thumbPortraitComponent?.toUrl() ?: card.thumbComponent?.toUrl()
             }
         }
@@ -234,7 +257,7 @@ class AbemaVodProvider : MainAPI() {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
         val headers = authorizedApiHeaders()
-        
+
         val rawJson = runCatching {
             app.get("$apiBase/v1/search/modules", params = mapOf("query" to q, "device" to "WEB", "itemLimit" to "20"), headers = headers, timeout = 20).text
         }.getOrNull()
@@ -293,7 +316,13 @@ class AbemaVodProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val seriesId = url.substringAfter("/video/title/").substringBefore("?").substringBefore("/").trim()
+        // Dukung /video/title/{seriesId} dan /video/title/{seriesId}/{seasonId}
+        val pathPart = url.substringAfter("/video/title/").substringBefore("?")
+        val segments = pathPart.split("/").filter { it.isNotBlank() }
+        val seriesId = segments.getOrNull(0).orEmpty()
+        val seasonFilter = segments.getOrNull(1)
+        if (seriesId.isEmpty()) throw IllegalArgumentException("URL tidak valid: $url")
+
         val headers = authorizedApiHeaders()
 
         val seriesInfo = runCatching {
@@ -302,11 +331,16 @@ class AbemaVodProvider : MainAPI() {
 
         val title = seriesInfo?.title?.takeIf { it.isNotBlank() } ?: seriesId
         val posterLandscape = seriesInfo?.thumbComponent?.toUrl() ?: seriesInfo?.thumbPortraitComponent?.toUrl()
-        
+
         val episodes = mutableListOf<Episode>()
         var epCounter = 1
 
-        val seasons = seriesInfo?.seasons.orEmpty()
+        val allSeasons = seriesInfo?.seasons.orEmpty()
+        // Filter ke season tertentu bila URL berasal dari hasil pencarian season.
+        val seasons = allSeasons
+            .filter { seasonFilter == null || it.id == seasonFilter }
+            .ifEmpty { allSeasons }
+
         if (seasons.isNotEmpty()) {
             for (season in seasons) {
                 val sid = season.id?.trim().orEmpty()
@@ -400,88 +434,84 @@ class AbemaVodProvider : MainAPI() {
         val headers = authorizedApiHeaders()
 
         // --- METODE 1: DASH CLEARKEY ---
-        try {
+        val dashOk = runCatching {
             val mpdUrl = "$vodCdnBase/program/$episodeId/playlist.mpd"
-            val mpdResp = app.get(mpdUrl, headers = headers).text
-            
-            val kidRegex = """default_KID="([^"]+)"""".toRegex()
-            val kidMatch = kidRegex.find(mpdResp)
-            
-            if (kidMatch != null) {
-                val kidStr = kidMatch.groupValues[1].replace("-", "")
-                if (kidStr.length == 32) {
-                    val kidBytes = AbemaAuthCrypto.decodeBase58("") // Just to init object
-                    val kidB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(hexToBytes(kidStr))
-                    
-                    val mediaToken = AbemaAuthCrypto.getMediaToken()
-                    val licenseUrl = "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=episode"
-                    val body = mapOf("kids" to listOf(kidB64), "type" to "temporary")
-                    
-                    val licJson = app.post(licenseUrl, json = body, headers = headers).text
-                    val rootNode = ObjectMapper().readTree(licJson)
-                    val keysNode = rootNode.get("keys")
-                    
-                    if (keysNode != null && keysNode.isArray && keysNode.size() > 0) {
-                        val keyObj = keysNode.get(0)
-                        val kVal = keyObj.get("k").asText()
-                        val kidVal = keyObj.get("kid").asText()
-                        
-                        var finalK = kVal
-                        if (kVal.count { it == '.' } >= 2) {
-                            val parts = kVal.split(".")
-                            val kSlice = parts[0]
-                            val ySlice = parts[1]
-                            val hashIv = parts[2]
-                            
-                            val memberId = AbemaAuthCrypto.getMemberId()
-                            if (memberId != null) {
-                                val derivedY = AbemaAuthCrypto.getYKey(kidVal, memberId, ySlice)
-                                finalK = AbemaAuthCrypto.aesDecrypt(hashIv, derivedY, AbemaAuthCrypto.decodeBase58(kSlice))
-                            }
-                        }
-                        
-                        if (finalK.isNotEmpty()) {
-                            val finalKb64 = if (finalK.length == 32 && finalK.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
-                                Base64.getUrlEncoder().withoutPadding().encodeToString(hexToBytes(finalK))
-                            } else {
-                                finalK
-                            }
-                            
-                            Log.d(TAG, "DASH ClearKey: KID=$kidB64, KEY=$finalKb64")
-                            
-                            callback(newDrmExtractorLink(
-                                source = this.name,
-                                name = "${this.name} DASH",
-                                url = mpdUrl,
-                                type = ExtractorLinkType.DASH,
-                                uuid = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b")
-                            ) {
-                                this.kid = kidB64
-                                this.key = finalKb64
-                                this.referer = "$mainUrl/"
-                                this.headers = headers
-                                this.quality = Qualities.Unknown.value
-                            })
-                            return true
-                        }
-                    }
-                }
+            val mpdText = app.get(mpdUrl, headers = headers, timeout = 20).text
+
+            val kidMatch = """default_KID="([0-9a-fA-F-]{36})"""".toRegex().find(mpdText)
+                ?: return@runCatching false
+            val kidStr = kidMatch.groupValues[1].replace("-", "")
+            if (kidStr.length != 32) return@runCatching false
+            val kidB64 = b64Url(hexToBytes(kidStr))
+
+            val mediaToken = AbemaAuthCrypto.getMediaToken()
+            val licenseUrl = "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=episode"
+            val requestJson = "{\"kids\":[\"$kidB64\"],\"type\":\"temporary\"}"
+
+            val licJson = app.post(
+                licenseUrl,
+                headers = headers + ("Content-Type" to "application/json"),
+                requestBody = requestJson.toRequestBody(JSON_MEDIA),
+                timeout = 20,
+            ).text
+
+            val rootNode = ObjectMapper().readTree(licJson)
+            val keysNode = rootNode.get("keys")
+            if (keysNode == null || !keysNode.isArray || keysNode.size() == 0) return@runCatching false
+
+            val keyObj = keysNode.get(0)
+            val kVal = keyObj.get("k")?.asText().orEmpty()
+            if (kVal.isEmpty()) return@runCatching false
+            val kidVal = keyObj.get("kid")?.asText() ?: kidB64
+
+            val finalKeyBytes: ByteArray = if (kVal.count { it == '.' } >= 2) {
+                val parts = kVal.split(".")
+                val memberId = AbemaAuthCrypto.getMemberId() ?: return@runCatching false
+                val derivedY = AbemaAuthCrypto.getYKey(kidVal, memberId, parts[1])
+                AbemaAuthCrypto.aesDecryptBytes(parts[2], derivedY, AbemaAuthCrypto.decodeBase58(parts[0]))
+            } else {
+                AbemaAuthCrypto.decodeKeyString(kVal)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Gagal DASH: ${e.message}")
+            if (finalKeyBytes.size != 16) {
+                Log.w(TAG, "Key DASH bukan 16 byte: ${finalKeyBytes.size}")
+                return@runCatching false
+            }
+            val finalKb64 = b64Url(finalKeyBytes)
+
+            Log.d(TAG, "DASH ClearKey OK: KID=$kidB64, KEY=$finalKb64")
+
+            callback(newDrmExtractorLink(
+                source = this.name,
+                name = "$name DASH",
+                url = mpdUrl,
+                type = ExtractorLinkType.DASH,
+                uuid = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b")
+            ) {
+                this.kid = kidB64
+                this.key = finalKb64
+                this.referer = "$mainUrl/"
+                this.headers = headers
+                this.quality = Qualities.Unknown.value
+            })
+            true
+        }.getOrElse {
+            Log.e(TAG, "Gagal DASH: ${it.message}")
+            false
         }
+        if (dashOk) return true
 
         // --- METODE 2: HLS PROXY (FALLBACK) ---
         Log.d(TAG, "Fallback ke HLS Proxy...")
+        hlsCid = episodeId
         ensureProxyStarted()
         if (proxyPort == -1) return false
 
         val originalPlaylistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
         val encodedUrl = URLEncoder.encode(originalPlaylistUrl, "UTF-8")
         val proxyUrl = "http://127.0.0.1:$proxyPort/playlist?url=$encodedUrl"
-        
+
         callback(newExtractorLink(
-            source = this.name, name = "${this.name} HLS (Proxy)", url = proxyUrl, type = ExtractorLinkType.M3U8,
+            source = this.name, name = "$name HLS (Proxy)", url = proxyUrl, type = ExtractorLinkType.M3U8,
         ) {
             this.referer = "$mainUrl/"
             this.headers = headers
@@ -521,19 +551,19 @@ class AbemaVodProvider : MainAPI() {
                                         path.startsWith("/playlist") -> {
                                             val urlParam = path.substringAfter("url=", "")
                                             val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
-                                            
+
                                             val conn = URL(targetUrl).openConnection() as HttpURLConnection
                                             conn.connectTimeout = 10000
                                             conn.readTimeout = 15000
                                             conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
                                             conn.setRequestProperty("Authorization", runBlocking { authorizedApiHeaders() }["Authorization"] ?: "")
-                                            
+
                                             val text = conn.inputStream.bufferedReader().use { it.readText() }
                                             conn.disconnect()
 
                                             val rewritten = StringBuilder()
                                             var isNextVariant = false
-                                            
+
                                             for (l in text.lines()) {
                                                 if (l.startsWith("#EXT-X-KEY")) {
                                                     val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
@@ -541,13 +571,13 @@ class AbemaVodProvider : MainAPI() {
                                                     if (ticket != null) {
                                                         val keyBytes = synchronized(keyDecryptLock) {
                                                             decryptedKeyCache.getOrPut(ticket) {
-                                                                runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket) }
+                                                                runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket, hlsCid.orEmpty()) }
                                                             }
                                                         }
                                                         val sessionId = UUID.randomUUID().toString()
                                                         sessionEntries[sessionId] = SessionEntry(ticket, System.currentTimeMillis())
                                                         pruneExpiredSessions()
-                                                        
+
                                                         val newLine = l.replace(ticketRegex, """URI="http://127.0.0.1:$proxyPort/key/$sessionId"""")
                                                         rewritten.append(newLine).append("\n")
                                                     } else {
@@ -569,9 +599,9 @@ class AbemaVodProvider : MainAPI() {
                                                     rewritten.append(l).append("\n")
                                                 }
                                             }
-                                            
+
                                             val responseBytes = rewritten.toString().toByteArray()
-                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${responseBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${responseBytes.size}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n".toByteArray())
                                             if (method == "GET") output.write(responseBytes)
                                         }
                                         path.startsWith("/key/") -> {
@@ -580,25 +610,25 @@ class AbemaVodProvider : MainAPI() {
                                             if (entry != null) {
                                                 val keyBytes = synchronized(keyDecryptLock) {
                                                     decryptedKeyCache.getOrPut(entry.ticket) {
-                                                        runBlocking { AbemaAuthCrypto.decryptLicenseKey(entry.ticket) }
+                                                        runBlocking { AbemaAuthCrypto.decryptLicenseKey(entry.ticket, hlsCid.orEmpty()) }
                                                     }
                                                 }
-                                                output.write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${keyBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+                                                output.write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${keyBytes.size}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n".toByteArray())
                                                 if (method == "GET") output.write(keyBytes)
                                             } else {
-                                                output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
+                                                output.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
                                             }
                                         }
                                         path.startsWith("/segment") -> {
                                             val urlParam = path.substringAfter("url=", "")
                                             val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
-                                            
+
                                             val conn = URL(targetUrl).openConnection() as HttpURLConnection
                                             conn.connectTimeout = 10000
                                             conn.readTimeout = 15000
                                             conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
                                             conn.setRequestProperty("Authorization", runBlocking { authorizedApiHeaders() }["Authorization"] ?: "")
-                                            
+
                                             val code = conn.responseCode
                                             output.write("HTTP/1.1 $code ${conn.responseMessage}\r\n".toByteArray())
                                             conn.headerFields.forEach { (k, v) ->
@@ -606,8 +636,8 @@ class AbemaVodProvider : MainAPI() {
                                                     v?.forEach { output.write("$k: $it\r\n".toByteArray()) }
                                                 }
                                             }
-                                            output.write("Access-Control-Allow-Origin: *\r\n\r\n".toByteArray())
-                                            
+                                            output.write("Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n".toByteArray())
+
                                             if (method == "GET" && code == 200) {
                                                 conn.inputStream.use { it.copyTo(output) }
                                             }
