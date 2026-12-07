@@ -338,56 +338,61 @@ object AbemaAuthCrypto {
     // Tabel rahasia dari Python
     private val SECRET_TABLES: Array<ByteArray> = arrayOf(
         byteArrayOf(
-            200.toByte(), 196.toByte(), 157.toByte(), 49, 219.toByte(), 232.toByte(), 69, 76,
-            83, 241.toByte(), 90, 229.toByte(), 150.toByte(), 242.toByte(), 92, 15,
-            84, 148.toByte(), 229.toByte(), 112, 54, 1, 119, 2,
-            169.toByte(), 57, 211.toByte(), 105, 136.toByte(), 202.toByte(), 103, 168.toByte()
+            200.toByte(), 196.toByte(), 157.toByte(), 49.toByte(), 219.toByte(), 232.toByte(), 69.toByte(), 76.toByte(),
+            83.toByte(), 241.toByte(), 90.toByte(), 229.toByte(), 150.toByte(), 242.toByte(), 92.toByte(), 15.toByte(),
+            84.toByte(), 148.toByte(), 229.toByte(), 112.toByte(), 54.toByte(), 1.toByte(), 119.toByte(), 2.toByte(),
+            169.toByte(), 57.toByte(), 211.toByte(), 105.toByte(), 136.toByte(), 202.toByte(), 103.toByte(), 168.toByte()
         ),
         byteArrayOf(
-            234.toByte(), 169.toByte(), 154.toByte(), 104, 251.toByte(), 227.toByte(), 123, 14,
-            69, 153.toByte(), 122, 248.toByte(), 216.toByte(), 214.toByte(), 90, 81,
-            11, 135.toByte(), 195.toByte(), 113, 29, 23, 116, 2,
-            161.toByte(), 38, 253.toByte(), 115, 142.toByte(), 200.toByte(), 42, 189.toByte()
+            234.toByte(), 169.toByte(), 154.toByte(), 104.toByte(), 251.toByte(), 227.toByte(), 123.toByte(), 14.toByte(),
+            69.toByte(), 153.toByte(), 122.toByte(), 248.toByte(), 216.toByte(), 214.toByte(), 90.toByte(), 81.toByte(),
+            11.toByte(), 135.toByte(), 195.toByte(), 113.toByte(), 29.toByte(), 23.toByte(), 116.toByte(), 2.toByte(),
+            161.toByte(), 38.toByte(), 253.toByte(), 115.toByte(), 142.toByte(), 200.toByte(), 42.toByte(), 189.toByte()
         ),
         byteArrayOf(
-            200.toByte(), 165.toByte(), 201.toByte(), 110, 242.toByte(), 224.toByte(), 40, 65,
-            59, 242.toByte(), 81, 195.toByte(), 162.toByte(), 188.toByte(), 101, 3,
-            79, 254.toByte(), 234.toByte(), 10, 16, 95, 72, 35,
-            164.toByte(), 67, 164.toByte(), 71, 240.toByte(), 227.toByte(), 121, 199.toByte()
+            200.toByte(), 165.toByte(), 201.toByte(), 110.toByte(), 242.toByte(), 224.toByte(), 40.toByte(), 65.toByte(),
+            59.toByte(), 242.toByte(), 81.toByte(), 195.toByte(), 162.toByte(), 188.toByte(), 101.toByte(), 3.toByte(),
+            79.toByte(), 254.toByte(), 234.toByte(), 10.toByte(), 16.toByte(), 95.toByte(), 72.toByte(), 35.toByte(),
+            164.toByte(), 67.toByte(), 164.toByte(), 71.toByte(), 240.toByte(), 227.toByte(), 121.toByte(), 199.toByte()
         ),
         byteArrayOf(
-            245.toByte(), 130.toByte(), 172.toByte(), 48, 216.toByte(), 131.toByte(), 115, 127,
-            66, 236.toByte(), 28, 185.toByte(), 136.toByte(), 252.toByte(), 90, 79,
-            119, 243.toByte(), 179.toByte(), 12, 72, 39, 98, 61,
-            137.toByte(), 71, 249.toByte(), 115, 214.toByte(), 177.toByte(), 21, 172.toByte()
+            245.toByte(), 130.toByte(), 172.toByte(), 48.toByte(), 216.toByte(), 131.toByte(), 115.toByte(), 127.toByte(),
+            66.toByte(), 236.toByte(), 28.toByte(), 185.toByte(), 136.toByte(), 252.toByte(), 90.toByte(), 79.toByte(),
+            119.toByte(), 243.toByte(), 179.toByte(), 12.toByte(), 72.toByte(), 39.toByte(), 98.toByte(), 61.toByte(),
+            137.toByte(), 71.toByte(), 249.toByte(), 115.toByte(), 214.toByte(), 177.toByte(), 21.toByte(), 172.toByte()
         ),
         byteArrayOf(
-            89, 223.toByte(), 151.toByte(), 248.toByte(), 170.toByte(), 122, 131.toByte(), 80,
-            144.toByte(), 118, 56, 163.toByte(), 241.toByte(), 252.toByte(), 134.toByte(), 140,
-            142.toByte(), 29, 185.toByte(), 213.toByte(), 230.toByte(), 84, 127, 54,
-            179.toByte(), 36, 10, 155.toByte(), 207.toByte(), 175.toByte(), 138.toByte(), 50
+            89.toByte(), 223.toByte(), 151.toByte(), 248.toByte(), 170.toByte(), 122.toByte(), 131.toByte(), 80.toByte(),
+            144.toByte(), 118.toByte(), 56.toByte(), 163.toByte(), 241.toByte(), 252.toByte(), 134.toByte(), 140.toByte(),
+            142.toByte(), 29.toByte(), 185.toByte(), 213.toByte(), 230.toByte(), 84.toByte(), 127.toByte(), 54.toByte(),
+            179.toByte(), 36.toByte(), 10.toByte(), 155.toByte(), 207.toByte(), 175.toByte(), 138.toByte(), 50.toByte()
         ),
         byteArrayOf(
-            14, 100, 3, 93, 159.toByte(), 22, 163.toByte(), 57,
-            95, 210.toByte(), 206.toByte(), 203.toByte(), 142.toByte(), 255.toByte(), 17, 137.toByte(),
-            104
+            14.toByte(), 100.toByte(), 3.toByte(), 93.toByte(), 159.toByte(), 22.toByte(), 163.toByte(), 57.toByte(),
+            95.toByte(), 210.toByte(), 206.toByte(), 203.toByte(), 142.toByte(), 255.toByte(), 17.toByte(), 137.toByte(),
+            104.toByte()
         )
     )
-    private val RC4_SEED_KEY = byteArrayOf(44, 128.toByte(), 188.toByte(), 10, 35, 20)
+    private val RC4_SEED_KEY: ByteArray = byteArrayOf(
+        44.toByte(), 128.toByte(), 188.toByte(), 10.toByte(), 35.toByte(), 20.toByte()
+    )
 
     fun getYKey(kid: String, userId: String, ySlice: String): ByteArray {
         require(ySlice.isNotEmpty()) { "ySlice kosong" }
         val versionFlag = ySlice.last().toString()
-        val MOD = 256
+        val mod: Int = 256
 
-        fun getConstStr(index: Int): String = String(rc4Crypt(RC4_SEED_KEY, SECRET_TABLES[index]), StandardCharsets.ISO_8859_1)
-        fun getConstList(index: Int): ByteArray = rc4Crypt(RC4_SEED_KEY, SECRET_TABLES[index])
+        fun getConstStr(index: Int): String =
+            String(rc4Crypt(RC4_SEED_KEY, SECRET_TABLES[index]), StandardCharsets.ISO_8859_1)
+
+        fun getConstList(index: Int): ByteArray =
+            rc4Crypt(RC4_SEED_KEY, SECRET_TABLES[index])
 
         return if (versionFlag == "5") {
             val saltBase = getConstStr(4)
-            val seedC = getFData(MOD, saltBase, kid + userId)
-            val seedF = getFData(MOD, String(seedC, StandardCharsets.ISO_8859_1), userId)
-            val seedD = getFData(MOD, String(seedC, StandardCharsets.ISO_8859_1), kid)
+            val seedC = getFData(mod, saltBase, kid + userId)
+            val seedF = getFData(mod, String(seedC, StandardCharsets.ISO_8859_1), userId)
+            val seedD = getFData(mod, String(seedC, StandardCharsets.ISO_8859_1), kid)
 
             val keyL = rc4Crypt(getConstList(5), seedF)
             val keyW = rc4Crypt(getConstList(5), seedD)
@@ -396,17 +401,17 @@ object AbemaAuthCrypto {
             val decryptedV = rc4Crypt(keyW, payloadV)
             returnIr(decryptedV, keyL)
         } else if (versionFlag == "4") {
-            val seedT = getFData(MOD, getConstStr(3), getConstStr(2) + kid)
-            val seedI = getFData(MOD, String(seedT, StandardCharsets.ISO_8859_1), userId + kid)
-            val seedO = getFData(MOD, String(seedT, StandardCharsets.ISO_8859_1), getConstStr(2) + userId)
+            val seedT = getFData(mod, getConstStr(3), getConstStr(2) + kid)
+            val seedI = getFData(mod, String(seedT, StandardCharsets.ISO_8859_1), userId + kid)
+            val seedO = getFData(mod, String(seedT, StandardCharsets.ISO_8859_1), getConstStr(2) + userId)
 
             val payloadU = decodeBase58(ySlice)
             val tempS = returnYr(seedO, payloadU)
             returnIr(tempS, seedI)
         } else {
-            val seedT = getFData(MOD, getConstStr(1), kid + getConstStr(0))
-            val seedI = getFData(MOD, String(seedT, StandardCharsets.ISO_8859_1), kid + userId)
-            val seedO = getFData(MOD, String(seedT, StandardCharsets.ISO_8859_1), userId + getConstStr(0))
+            val seedT = getFData(mod, getConstStr(1), kid + getConstStr(0))
+            val seedI = getFData(mod, String(seedT, StandardCharsets.ISO_8859_1), kid + userId)
+            val seedO = getFData(mod, String(seedT, StandardCharsets.ISO_8859_1), userId + getConstStr(0))
 
             val payloadU = decodeBase58(ySlice)
             val tempS = returnIr(payloadU, seedI)
