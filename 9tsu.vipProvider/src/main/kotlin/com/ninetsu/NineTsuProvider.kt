@@ -254,13 +254,13 @@ class NineTsuProvider : MainAPI() {
                 }
                 
                 when {
-                    src.contains("jorvatek.xyz") -> {
-                        val idMatch = Regex("""jorvatek\.xyz/embed/([^?]+)""").find(src)
+                    src.contains("pelzunoq.xyz") -> {
+                        val idMatch = Regex("""pelzunoq\.xyz/embed/([^?]+)""").find(src)
                         val videoId = idMatch?.groupValues?.get(1)
                         if (videoId != null) {
                             try {
                                 val apiUrl = "https://obnoxious-elysia-herycp-161a17d4.koyeb.app/api/playlist?id=$videoId"
-                                callback.invoke(newExtractorLink("jorvatek", this.name, apiUrl, ExtractorLinkType.M3U8) {
+                                callback.invoke(newExtractorLink("pelzunoq", this.name, apiUrl, ExtractorLinkType.M3U8) {
                                     this.referer = data
                                     this.quality = Qualities.Unknown.value
                                 })
