@@ -1,5 +1,6 @@
 package com.abemavod
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.app
@@ -40,14 +41,18 @@ object AbemaAuthCrypto {
     @Volatile private var mediaTokenFetchedAtMs: Long = 0L
     private const val MEDIA_TOKEN_TTL_MS = 300_000L
 
+    // ANOTASI INI YANG MEMBUAT JACKSON MENGABAIKAN FIELD SEPERTI "profile"
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class UserAuthResponse(
         @JsonProperty("token") val token: String? = null,
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class MediaTokenResponse(
         @JsonProperty("token") val token: String? = null,
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class LicenseResponse(
         @JsonProperty("k") val k: String? = null,
         @JsonProperty("cid") val cid: String? = null,
@@ -125,7 +130,6 @@ object AbemaAuthCrypto {
         val newDeviceId = UUID.randomUUID().toString()
         val aks = generateAks(newDeviceId)
         
-        // Persis seperti di dalam tanda kutip tunggal curl: ada spasi setelah : dan ,
         val jsonBody = "{\"deviceId\": \"$newDeviceId\", \"applicationKeySecret\": \"$aks\"}"
 
         println("AbemaCryptoDebug: ========== REQUEST START (HttpURLConnection) ==========")
@@ -141,7 +145,6 @@ object AbemaAuthCrypto {
                 conn.connectTimeout = 20000
                 conn.readTimeout = 20000
 
-                // Header tanpa X-Abema-PAT, persis seperti skrip Python yang sukses
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.setRequestProperty("Accept", "application/json")
                 conn.setRequestProperty("Origin", "https://abema.tv")
@@ -149,7 +152,6 @@ object AbemaAuthCrypto {
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
                 conn.setRequestProperty("Accept-Language", "ja,en-US;q=0.9,en;q=0.8")
 
-                // Tulis body ke stream (ini memastikan byte-nya 100% sama)
                 val bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
                 conn.setFixedLengthStreamingMode(bodyBytes.size)
                 conn.outputStream.use { it.write(bodyBytes) }
