@@ -193,7 +193,7 @@ class AbemaVodProvider : MainAPI() {
         return Pair(allCards.take(limit), next)
     }
 
-    // --- PAGINASI BERANDA & VIEW ALL (DIPERBAIKI) ---
+    // --- PAGINASI BERANDA & VIEW ALL ---
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val headers = authorizedApiHeaders()
         val sections = mutableListOf<HomePageList>()
@@ -231,11 +231,9 @@ class AbemaVodProvider : MainAPI() {
                 }
                 
                 if (searchItems.isNotEmpty()) {
-                    // isHorizontalImages = false membuat CS3 menampilkan tombol panah View All
                     sections.add(HomePageList(name = gname, list = searchItems, isHorizontalImages = false))
                 }
             }
-            // Beranda utama tidak perlu scroll page 2 (karena sudah memuat semua baris)
             return newHomePageResponse(list = sections, hasNext = false)
         }
 
@@ -469,7 +467,8 @@ class AbemaVodProvider : MainAPI() {
                                             conn.connectTimeout = 10000
                                             conn.readTimeout = 15000
                                             conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                            conn.setRequestProperty("Authorization", authorizedApiHeaders()["Authorization"] ?: "")
+                                            // PERBAIKAN: Gunakan runBlocking untuk memanggil fungsi suspend di thread
+                                            conn.setRequestProperty("Authorization", runBlocking { authorizedApiHeaders() }["Authorization"] ?: "")
                                             
                                             val text = conn.inputStream.bufferedReader().use { it.readText() }
                                             conn.disconnect()
@@ -541,7 +540,8 @@ class AbemaVodProvider : MainAPI() {
                                             conn.connectTimeout = 10000
                                             conn.readTimeout = 15000
                                             conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                            conn.setRequestProperty("Authorization", authorizedApiHeaders()["Authorization"] ?: "")
+                                            // PERBAIKAN: Gunakan runBlocking
+                                            conn.setRequestProperty("Authorization", runBlocking { authorizedApiHeaders() }["Authorization"] ?: "")
                                             
                                             val code = conn.responseCode
                                             output.write("HTTP/1.1 $code ${conn.responseMessage}\r\n".toByteArray())
