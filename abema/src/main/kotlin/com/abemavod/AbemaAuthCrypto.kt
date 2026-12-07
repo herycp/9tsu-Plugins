@@ -120,11 +120,8 @@ object AbemaAuthCrypto {
         val newDeviceId = UUID.randomUUID().toString()
         val aks = generateAks(newDeviceId)
 
-        // Gunakan raw string JSON agar persis sama dengan Python
-        val jsonBody = "{\"deviceId\":\"$newDeviceId\",\"applicationKeySecret\":\"$aks\"}"
-        
         println("AbemaCryptoDebug: Mengirim request ke /v1/users")
-        println("AbemaCryptoDebug: Payload: $jsonBody")
+        println("AbemaCryptoDebug: Device ID: $newDeviceId")
         
         try {
             val response = app.post(
@@ -134,10 +131,13 @@ object AbemaAuthCrypto {
                     "Accept" to "application/json",
                     "Origin" to "https://abema.tv",
                     "Referer" to "https://abema.tv/",
-                    // User-Agent disamakan persis dengan skrip Python
+                    // INI KUNCI UTAMANYA: User-Agent lengkap
                     "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 ),
-                data = jsonBody, // Gunakan data, bukan json=mapOf
+                json = mapOf(
+                    "deviceId" to newDeviceId,
+                    "applicationKeySecret" to aks,
+                ),
                 timeout = 20,
             )
             

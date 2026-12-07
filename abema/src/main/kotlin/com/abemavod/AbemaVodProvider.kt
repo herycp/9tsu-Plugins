@@ -39,10 +39,6 @@ class AbemaVodProvider : MainAPI() {
         "Referer" to "https://abema.tv/",
     )
 
-    // ------------------------------------------------------------------
-    // Data classes (Disesuaikan dengan JSON asli Abema)
-    // ------------------------------------------------------------------
-
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ThumbComponent(
         @JsonProperty("urlPrefix") val urlPrefix: String? = null,
@@ -87,7 +83,6 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("paging") val paging: Paging? = null,
     )
 
-    // --- Struktur JSON untuk Load Detail ---
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class EpisodeGroupItem(
         @JsonProperty("id") val id: String? = null,
@@ -143,10 +138,6 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList(),
     )
 
-    // ------------------------------------------------------------------
-    // Helpers & DEBUGGING
-    // ------------------------------------------------------------------
-
     private suspend fun authorizedApiHeaders(): Map<String, String> {
         println("AbemaDebug: Meminta token otentikasi...")
         val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
@@ -155,7 +146,6 @@ class AbemaVodProvider : MainAPI() {
             return defaultHeaders
         }
         println("AbemaDebug: Token berhasil didapatkan (Panjang: ${token.length})")
-        // PENTING: Gunakan "bearer" huruf kecil sesuai standar API Abema
         return defaultHeaders + ("Authorization" to "bearer $token")
     }
 
@@ -172,7 +162,7 @@ class AbemaVodProvider : MainAPI() {
             val params = mutableMapOf(
                 "limit" to (limit - allCards.size).coerceAtLeast(1).toString(),
                 "onlyFree" to "true",
-                "device" to "web", // Wajib untuk endpoint cards
+                "device" to "web",
             )
             next?.let { params["next"] = it }
 
@@ -201,10 +191,6 @@ class AbemaVodProvider : MainAPI() {
         return allCards.take(limit)
     }
 
-    // ------------------------------------------------------------------
-    // Home page (Menggunakan /v1/video/genres)
-    // ------------------------------------------------------------------
-
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
 
@@ -232,7 +218,6 @@ class AbemaVodProvider : MainAPI() {
 
         println("AbemaDebug: Berhasil memuat ${genresResp.genres.size} genre. Memproses 5 genre pertama...")
         
-        // Ambil 5 genre pertama untuk menghindari rate-limit
         for (genre in genresResp.genres.take(5)) {
             val gid = genre.id?.trim().orEmpty()
             val gname = genre.name?.trim().orEmpty()
@@ -264,26 +249,17 @@ class AbemaVodProvider : MainAPI() {
                         isHorizontalImages = false,
                     )
                 )
-            } else {
-                println("AbemaDebug: [WARNING] Genre '$gname' tidak mengembalikan item.")
             }
         }
 
-        println("AbemaDebug: Selesai memproses HomePage. Total section: ${sections.size}")
         return newHomePageResponse(list = sections, hasNext = false)
     }
-
-    // ------------------------------------------------------------------
-    // Search
-    // ------------------------------------------------------------------
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
 
         val headers = authorizedApiHeaders()
-        println("AbemaDebug: Mencari judul: $q")
-        
         val resp = runCatching {
             app.get(
                 "$apiBase/v1/search",
@@ -293,7 +269,7 @@ class AbemaVodProvider : MainAPI() {
             ).parsedSafe<FeatureCardsResponse>()
         }.getOrNull()
 
-        val results = resp?.cards.orEmpty().mapNotNull { card ->
+        return resp?.cards.orEmpty().mapNotNull { card ->
             val sid = card.seriesId?.trim().orEmpty()
             val title = card.title?.trim().orEmpty()
             if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
@@ -301,14 +277,7 @@ class AbemaVodProvider : MainAPI() {
                 this.posterUrl = card.thumbComponent?.toUrl()
             }
         }.distinctBy { it.url }
-
-        println("AbemaDebug: Pencarian selesai. Ditemukan ${results.size} hasil.")
-        return results
     }
-
-    // ------------------------------------------------------------------
-    // Load (series detail) - (Tidak diubah)
-    // ------------------------------------------------------------------
 
     private fun ProgramEntry.isFreeVod(): Boolean {
         val termsList = if (video != null && video.terms.isNotEmpty()) video.terms else terms
