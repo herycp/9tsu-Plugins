@@ -1,6 +1,7 @@
 package com.abemavod
 
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.app
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
@@ -34,6 +35,12 @@ object AbemaAuthCrypto {
     @Volatile private var mediaToken: String? = null
     @Volatile private var mediaTokenFetchedAtMs: Long = 0L
     private const val MEDIA_TOKEN_TTL_MS = 300_000L
+
+    // KUNCI 1: Gunakan Data Class untuk Payload agar format JSON valid dan presisi
+    private data class AuthPayload(
+        @JsonProperty("deviceId") val deviceId: String,
+        @JsonProperty("applicationKeySecret") val applicationKeySecret: String,
+    )
 
     private data class UserAuthResponse(
         @JsonProperty("token") val token: String? = null,
@@ -119,28 +126,30 @@ object AbemaAuthCrypto {
 
         val newDeviceId = UUID.randomUUID().toString()
         val aks = generateAks(newDeviceId)
+        val payload = AuthPayload(newDeviceId, aks)
 
-        println("AbemaCryptoDebug: Mengirim request ke /v1/users")
-        println("AbemaCryptoDebug: Device ID: $newDeviceId")
-        println("AbemaCryptoDebug: AKS: $aks")
-        
+        val headers = mapOf(
+            "Content-Type" to "application/json", // KUNCI 2: Paksa content-type tanpa charset
+            "Accept" to "application/json",
+            "Origin" to "https://abema.tv",
+            "Referer" to "https://abema.tv/",
+            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept-Language" to "ja,en-US;q=0.9,en;q=0.8"
+        )
+
+        // KUNCI 3: Cetak Semua Request ke Logcat untuk Inspeksi
+        println("AbemaCryptoDebug: ========== REQUEST START ==========")
+        println("AbemaCryptoDebug: URL: $API_BASE/v1/users")
+        headers.forEach { (k, v) -> println("AbemaCryptoDebug: Header -> $k: $v") }
+        val jsonBody = ObjectMapper().writeValueAsString(payload)
+        println("AbemaCryptoDebug: Body: $jsonBody")
+        println("AbemaCryptoDebug: ========== REQUEST END ==========")
+
         try {
             val response = app.post(
                 url = "$API_BASE/v1/users",
-                headers = mapOf(
-                    // KUNCI 1: Tambahkan X-Abema-PAT
-                    "X-Abema-PAT" to "web",
-                    "Content-Type" to "application/json",
-                    "Accept" to "application/json",
-                    "Origin" to "https://abema.tv",
-                    "Referer" to "https://abema.tv/",
-                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                ),
-                // KUNCI 2: Gunakan json = mapOf agar Cloudstream men-serialisasi dengan benar
-                json = mapOf(
-                    "deviceId" to newDeviceId,
-                    "applicationKeySecret" to aks,
-                ),
+                headers = headers,
+                json = payload, // Kirim objek, bukan map
                 timeout = 20,
             )
             
@@ -153,7 +162,7 @@ object AbemaAuthCrypto {
                 throw IllegalStateException("HTTP Error ${response.code}: $rawBody")
             }
 
-            val parsed = com.fasterxml.jackson.databind.ObjectMapper().readValue(rawBody, UserAuthResponse::class.java)
+            val parsed = ObjectMapper().readValue(rawBody, UserAuthResponse::class.java)
             val token = parsed.token?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Token kosong di response")
 
