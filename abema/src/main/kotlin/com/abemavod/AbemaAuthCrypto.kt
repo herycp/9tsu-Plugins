@@ -276,15 +276,19 @@ object AbemaAuthCrypto {
         return cipher.doFinal(data.copyOfRange(0, blockLen))
     }
 
+    // Fungsi bantuan untuk konversi Int ke Byte dengan aman
+    private fun intArrayToBytes(vararg values: Int): ByteArray = ByteArray(values.size) { values[it].toByte() }
+
     private val SECRET_TABLES = arrayOf(
-        intArrayOf(200, 196, 157, 49, 219, 232, 69, 76, 83, 241, 90, 229, 150, 242, 92, 15, 84, 148, 229, 112, 54, 1, 119, 2, 169, 57, 211, 105, 136, 202, 103, 168).map { it.toByte() }.toByteArray(),
-        intArrayOf(234, 169, 154, 104, 251, 227, 123, 14, 69, 153, 122, 248, 216, 214, 90, 81, 11, 135, 195, 113, 29, 23, 116, 2, 161, 38, 253, 115, 142, 200, 42, 189).map { it.toByte() }.toByteArray(),
-        intArrayOf(200, 165, 201, 110, 242, 224, 40, 65, 59, 242, 81, 195, 162, 188, 101, 3, 79, 254, 234, 10, 16, 95, 72, 35, 164, 67, 164, 71, 240, 227, 121, 199).map { it.toByte() }.toByteArray(),
-        intArrayOf(245, 130, 172, 48, 216, 131, 115, 127, 66, 236, 28, 185, 136, 252, 90, 79, 119, 243, 179, 12, 72, 39, 98, 61, 137, 71, 249, 115, 214, 177, 21, 172).map { it.toByte() }.toByteArray(),
-        intArrayOf(89, 223, 151, 248, 170, 122, 131, 80, 144, 118, 56, 163, 241, 252, 134, 140, 142, 29, 185, 213, 230, 84, 127, 54, 179, 36, 10, 155, 207, 175, 138, 50).map { it.toByte() }.toByteArray(),
-        intArrayOf(14, 100, 3, 93, 159, 22, 163, 57, 95, 210, 206, 203, 142, 255, 17, 137, 104).map { it.toByte() }.toByteArray()
+        intArrayToBytes(200, 196, 157, 49, 219, 232, 69, 76, 83, 241, 90, 229, 150, 242, 92, 15, 84, 148, 229, 112, 54, 1, 119, 2, 169, 57, 211, 105, 136, 202, 103, 168),
+        intArrayToBytes(234, 169, 154, 104, 251, 227, 123, 14, 69, 153, 122, 248, 216, 214, 90, 81, 11, 135, 195, 113, 29, 23, 116, 2, 161, 38, 253, 115, 142, 200, 42, 189),
+        intArrayToBytes(200, 165, 201, 110, 242, 224, 40, 65, 59, 242, 81, 195, 162, 188, 101, 3, 79, 254, 234, 10, 16, 95, 72, 35, 164, 67, 164, 71, 240, 227, 121, 199),
+        intArrayToBytes(245, 130, 172, 48, 216, 131, 115, 127, 66, 236, 28, 185, 136, 252, 90, 79, 119, 243, 179, 12, 72, 39, 98, 61, 137, 71, 249, 115, 214, 177, 21, 172),
+        intArrayToBytes(89, 223, 151, 248, 170, 122, 131, 80, 144, 118, 56, 163, 241, 252, 134, 140, 142, 29, 185, 213, 230, 84, 127, 54, 179, 36, 10, 155, 207, 175, 138, 50),
+        intArrayToBytes(14, 100, 3, 93, 159, 22, 163, 57, 95, 210, 206, 203, 142, 255, 17, 137, 104)
     )
-    private val RC4_SEED_KEY = byteArrayOf(44, 128, 188.toByte(), 10, 35, 20)
+    
+    private val RC4_SEED_KEY = intArrayToBytes(44, 128, 188, 10, 35, 20)
 
     fun getYKey(kid: String, userId: String, ySlice: String): ByteArray {
         val versionFlag = ySlice.last().toString()
