@@ -25,6 +25,8 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedOutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -422,10 +424,20 @@ class AbemaVodProvider : MainAPI() {
 
                     val mediaToken = AbemaAuthCrypto.getMediaToken()
                     val licenseUrl = "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=episode"
-                    val body = mapOf("kids" to listOf(kidB64), "type" to "temporary")
+                    val jsonPayload = ObjectMapper().writeValueAsString(
+                        mapOf("kids" to listOf(kidB64), "type" to "temporary")
+                    )
+                    val licenseHeaders = headers + mapOf(
+                        "Content-Type" to "application/json",
+                        "Accept" to "application/json",
+                    )
 
                     Log.d(TAG, "[DASH] Requesting license: $licenseUrl with kidB64=$kidB64")
-                    val licResp = app.post(licenseUrl, json = body, headers = headers)
+                    val licResp = app.post(
+                        licenseUrl,
+                        headers = licenseHeaders,
+                        requestBody = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType())
+                    )
                     val licJson = licResp.text
                     Log.d(TAG, "[DASH] License HTTP ${licResp.code}, body=$licJson")
 
@@ -445,7 +457,7 @@ class AbemaVodProvider : MainAPI() {
                             val parts = kVal.split(".")
                             val kSlice = parts[0]
                             val ySlice = parts[1]
-                            val hashIv = parts[2]
+                            val hashIv = parts.last()
 
                             val memberId = AbemaAuthCrypto.getMemberId()
                             Log.d(TAG, "[DASH] Encrypted k detected. memberId=$memberId, ySlice=$ySlice")
@@ -466,7 +478,7 @@ class AbemaVodProvider : MainAPI() {
                                 Base64.getUrlEncoder().withoutPadding()
                                     .encodeToString(AbemaAuthCrypto.hexToBytes(finalK))
                             } else {
-                                finalK
+                                finalK.trimEnd('=')
                             }
 
                             Log.d(TAG, "[DASH] Sending link -> KID=$kidB64, KEY=$finalKb64")
