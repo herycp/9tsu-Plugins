@@ -26,6 +26,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 class AbemaVodProvider : MainAPI() {
@@ -44,6 +45,12 @@ class AbemaVodProvider : MainAPI() {
         "Origin" to "https://abema.tv",
         "Referer" to "https://abema.tv/",
     )
+
+    // --- Penyimpanan Global untuk Server Proxy ---
+    private var proxyServer: ServerSocket? = null
+    private var proxyPort: Int = -1
+    private val keyStore = ConcurrentHashMap<String, ByteArray>()
+    private val playlistStore = ConcurrentHashMap<String, String>()
 
     // --- Data Classes (sama seperti sebelumnya) ---
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -397,7 +404,7 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
-    // --- LOAD LINKS (DIPERBARUI DENGAN PROXY LOKAL) ---
+    // --- LOAD LINKS (DIPERBARUI DENGAN PROXY LOKAL GLOBAL) ---
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -411,7 +418,66 @@ class AbemaVodProvider : MainAPI() {
         val headers = authorizedApiHeaders()
 
         try {
-            // 1. Dapatkan kunci yang sudah didekripsi
+            // 1. Inisialisasi server proxy jika belum berjalan
+            if (proxyServer == null) {
+                proxyServer = ServerSocket()
+                proxyServer?.bind(InetSocketAddress("127.0.0.1", 0))
+                proxyPort = proxyServer?.localPort ?: -1
+                println("AbemaDebug: Server proxy lokal berjalan di port $proxyPort")
+
+                thread {
+                    while (true) {
+                        try {
+                            val client = proxyServer?.accept() ?: break
+                            thread {
+                                try {
+                                    val input = client.getInputStream().bufferedReader()
+                                    val requestLine = input.readLine()
+                                    if (requestLine != null) {
+                                        val path = requestLine.split(" ")[1]
+                                        val output: OutputStream = client.getOutputStream()
+
+                                        if (path.startsWith("/playlist/")) {
+                                            // Sajikan m3u8 yang dimodifikasi
+                                            val id = path.removePrefix("/playlist/")
+                                            val modifiedPlaylist = playlistStore[id]
+                                            if (modifiedPlaylist != null) {
+                                                val response = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${modifiedPlaylist.toByteArray().size}\r\n\r\n$modifiedPlaylist"
+                                                output.write(response.toByteArray())
+                                            } else {
+                                                output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
+                                            }
+                                        } else if (path.startsWith("/key/")) {
+                                            // Sajikan kunci yang sudah didekripsi
+                                            val id = path.removePrefix("/key/")
+                                            val key = keyStore[id]
+                                            if (key != null) {
+                                                val response = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${key.size}\r\n\r\n"
+                                                output.write(response.toByteArray())
+                                                output.write(key)
+                                            } else {
+                                                output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
+                                            }
+                                        } else {
+                                            output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
+                                        }
+                                        output.flush()
+                                    }
+                                } catch (e: Exception) {
+                                    // Abaikan error pada koneksi individual
+                                } finally {
+                                    client.close()
+                                }
+                            }
+                        } catch (e: Exception) {
+                            // Server socket ditutup, keluar dari loop
+                            break
+                        }
+                    }
+                }
+            }
+
+            // 2. Dapatkan kunci yang sudah didekripsi
             println("AbemaDebug: Mengambil playlist m3u8...")
             val playlistText = app.get(originalPlaylistUrl, headers = headers).text
 
@@ -438,56 +504,17 @@ class AbemaVodProvider : MainAPI() {
             val decryptedKeyBase64 = Base64.getUrlEncoder().withoutPadding().encodeToString(decryptedKeyBytes)
             println("AbemaDebug: Kunci berhasil dibongkar: $decryptedKeyBase64")
 
-            // 2. Jalankan server proxy lokal di thread terpisah
-            val serverSocket = ServerSocket()
-            serverSocket.bind(InetSocketAddress("127.0.0.1", 0)) // Gunakan port acak yang tersedia
-            val localPort = serverSocket.localPort
-            println("AbemaDebug: Server proxy lokal berjalan di port $localPort")
+            // 3. Simpan playlist dan kunci di penyimpanan global
+            val sessionId = UUID.randomUUID().toString()
+            val modifiedPlaylist = playlistText.replace(
+                """URI="abematv-license://$ticket"""",
+                "URI=\"http://127.0.0.1:$proxyPort/key/$sessionId\""
+            )
+            playlistStore[sessionId] = modifiedPlaylist
+            keyStore[sessionId] = decryptedKeyBytes
 
-            thread {
-                try {
-                    while (true) {
-                        val client = serverSocket.accept()
-                        thread {
-                            try {
-                                val input = client.getInputStream().bufferedReader()
-                                val requestLine = input.readLine()
-                                if (requestLine != null) {
-                                    val path = requestLine.split(" ")[1]
-                                    val output: OutputStream = client.getOutputStream()
-
-                                    if (path == "/playlist.m3u8") {
-                                        // Sajikan m3u8 yang dimodifikasi
-                                        val modifiedPlaylist = playlistText.replace(
-                                            """URI="abematv-license://$ticket"""",
-                                            "URI=\"http://127.0.0.1:$localPort/key\""
-                                        )
-                                        val response = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${modifiedPlaylist.toByteArray().size}\r\n\r\n$modifiedPlaylist"
-                                        output.write(response.toByteArray())
-                                    } else if (path == "/key") {
-                                        // Sajikan kunci yang sudah didekripsi
-                                        val response = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${decryptedKeyBytes.size}\r\n\r\n"
-                                        output.write(response.toByteArray())
-                                        output.write(decryptedKeyBytes)
-                                    } else {
-                                        output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
-                                    }
-                                    output.flush()
-                                }
-                            } catch (e: Exception) {
-                                // Abaikan error pada koneksi individual
-                            } finally {
-                                client.close()
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    // Server socket ditutup, keluar dari loop
-                }
-            }
-
-            // 3. Kirim URL proxy ke player
-            val proxyPlaylistUrl = "http://127.0.0.1:$localPort/playlist.m3u8"
+            // 4. Kirim URL proxy ke player
+            val proxyPlaylistUrl = "http://127.0.0.1:$proxyPort/playlist/$sessionId"
             callback(newExtractorLink(
                 source = this.name,
                 name = "${this.name} HLS (Proxy)",
