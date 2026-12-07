@@ -21,7 +21,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import java.io.OutputStream
+import kotlinx.coroutines.runBlocking
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -54,7 +54,7 @@ class AbemaVodProvider : MainAPI() {
     private var proxyServer: ServerSocket? = null
     private var proxyPort: Int = -1
     private val keyStore = ConcurrentHashMap<String, ByteArray>()
-    private val executor = Executors.newFixedThreadPool(10) // Batasi thread agar tidak OOM
+    private val executor = Executors.newFixedThreadPool(10)
 
     // --- Data Classes ---
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -343,7 +343,8 @@ class AbemaVodProvider : MainAPI() {
                                                 val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
                                                 val ticket = ticketRegex.find(l)?.groupValues?.get(1)
                                                 if (ticket != null) {
-                                                    val keyBytes = AbemaAuthCrypto.decryptLicenseKey(ticket)
+                                                    // PERBAIKAN: Bungkus fungsi suspend dengan runBlocking
+                                                    val keyBytes = runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket) }
                                                     val sessionId = UUID.randomUUID().toString()
                                                     keyStore[sessionId] = keyBytes
                                                     val newLine = l.replace(ticketRegex, """URI="http://127.0.0.1:$proxyPort/key/$sessionId"""")
