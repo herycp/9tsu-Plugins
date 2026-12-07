@@ -6,12 +6,16 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.app
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.math.BigInteger
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.charset.StandardCharsets
-import java.util.Calendar
-import java.util.TimeZone
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -23,9 +27,14 @@ object AbemaAuthCrypto {
     private const val LICENSE_URL = "https://license.abema.io/abematv-hls"
     private const val TAG = "AbemaCrypto"
 
+    private const val BASE58_ALPHABET =
+        "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
-    private val H_KEY_BYTES: ByteArray = hexToBytes("3AF0298C219469522A313570E8583005A642E73EDD58E3EA2FB7339D3DF1597E")
+    private val H_KEY_BYTES: ByteArray = hexToBytes(
+        "3AF0298C219469522A313570E8583005A642E73EDD58E3EA2FB7339D3DF1597E"
+    )
 
     private val SECRET_KEY_BYTES: ByteArray = (
         "v+Gjs=25Aw5erR!J8ZuvRrCx*rGswhB&qdHd_SYerEWdU&a?3DzN9BRbp5KwY4hEmcj5#fykMjJ=" +
@@ -42,7 +51,9 @@ object AbemaAuthCrypto {
 
     // --- DATA CLASSES ---
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class UserProfile(@JsonProperty("userId") val userId: String? = null)
+    private data class UserProfile(
+        @JsonProperty("userId") val userId: String? = null,
+    )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class UserAuthResponse(
@@ -51,7 +62,9 @@ object AbemaAuthCrypto {
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class MediaTokenResponse(@JsonProperty("token") val token: String? = null)
+    private data class MediaTokenResponse(
+        @JsonProperty("token") val token: String? = null,
+    )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class LicenseResponse(
@@ -67,7 +80,8 @@ object AbemaAuthCrypto {
         val out = ByteArray(clean.length / 2)
         var i = 0
         while (i < clean.length) {
-            out[i / 2] = ((clean[i].digitToInt(16) shl 4) + clean[i + 1].digitToInt(16)).toByte()
+            out[i / 2] =
+                ((clean[i].digitToInt(16) shl 4) + clean[i + 1].digitToInt(16)).toByte()
             i += 2
         }
         return out
@@ -82,23 +96,29 @@ object AbemaAuthCrypto {
         return mac.doFinal(data)
     }
 
-    fun generateAks(devId: String, nowEpochSeconds: Long = System.currentTimeMillis() / 1000L): String {
+    fun generateAks(devId: String, nowEpochSeconds: Long = Instant.now().epochSecond): String {
         val ts1Hour = ((nowEpochSeconds / 3600L) + 1L) * 3600L
-        val utc = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
-            timeInMillis = ts1Hour * 1000L
-        }
+        val utcDt = Instant.ofEpochSecond(ts1Hour).atZone(ZoneOffset.UTC)
 
-        val month = utc.get(Calendar.MONTH) + 1
-        val dayMod5 = utc.get(Calendar.DAY_OF_MONTH) % 5
-        val hourMod5 = utc.get(Calendar.HOUR_OF_DAY) % 5
+        val month = utcDt.monthValue
+        val dayMod5 = utcDt.dayOfMonth % 5
+        val hourMod5 = utcDt.hour % 5
 
         val devBytes = devId.toByteArray(StandardCharsets.UTF_8)
         val tsBytes = ts1Hour.toString().toByteArray(StandardCharsets.UTF_8)
 
         var tmp = ByteArray(0)
 
-        fun mixOnce(nonce: ByteArray) { tmp = hmacSha256(SECRET_KEY_BYTES, nonce) }
-        fun mixTmp(count: Int) { repeat(count.coerceAtLeast(0)) { mixOnce(tmp) } }
+        fun mixOnce(nonce: ByteArray) {
+            tmp = hmacSha256(SECRET_KEY_BYTES, nonce)
+        }
+
+        fun mixTmp(count: Int) {
+            repeat(count.coerceAtLeast(0)) {
+                mixOnce(tmp)
+            }
+        }
+
         fun mixTwist(nonce: ByteArray) {
             val encoded = b64UrlNoPad(tmp).toByteArray(StandardCharsets.US_ASCII)
             mixOnce(encoded + nonce)
@@ -125,26 +145,51 @@ object AbemaAuthCrypto {
 
         val newDeviceId = UUID.randomUUID().toString()
         val aks = generateAks(newDeviceId)
+
         val jsonBody = "{\"deviceId\": \"$newDeviceId\", \"applicationKeySecret\": \"$aks\"}"
 
-        try {
-            val response = app.post(
-                url = "$API_BASE/v1/users",
-                headers = mapOf(
-                    "Accept" to "application/json",
-                    "Origin" to "https://abema.tv",
-                    "Referer" to "https://abema.tv/",
-                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                ),
-                requestBody = jsonBody.toRequestBody(JSON_MEDIA),
-                timeout = 20,
-            )
+        println("AbemaCryptoDebug: ========== REQUEST START (HttpURLConnection) ==========")
+        println("AbemaCryptoDebug: URL: $API_BASE/v1/users")
+        println("AbemaCryptoDebug: Body: $jsonBody")
 
-            val rawBody = response.text
-            if (response.code != 200) throw IllegalStateException("HTTP ${response.code}: $rawBody")
+        try {
+            val (responseCode, rawBody) = withContext(Dispatchers.IO) {
+                val url = URL("$API_BASE/v1/users")
+                val conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.connectTimeout = 20000
+                conn.readTimeout = 20000
+
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("Accept", "application/json")
+                conn.setRequestProperty("Origin", "https://abema.tv")
+                conn.setRequestProperty("Referer", "https://abema.tv/")
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                conn.setRequestProperty("Accept-Language", "ja,en-US;q=0.9,en;q=0.8")
+
+                val bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+                conn.setFixedLengthStreamingMode(bodyBytes.size)
+                conn.outputStream.use { it.write(bodyBytes) }
+
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+
+                Pair(code, body)
+            }
+
+            println("AbemaCryptoDebug: HTTP Status Code: $responseCode")
+            println("AbemaCryptoDebug: Response Body: $rawBody")
+            println("AbemaCryptoDebug: ========== REQUEST END ==========")
+
+            if (responseCode != 200) {
+                throw IllegalStateException("HTTP Error $responseCode: $rawBody")
+            }
 
             val parsed = ObjectMapper().readValue(rawBody, UserAuthResponse::class.java)
-            val token = parsed.token?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("Token kosong")
+            val token = parsed.token?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Token kosong di response")
 
             synchronized(lock) {
                 deviceId = newDeviceId
@@ -153,18 +198,29 @@ object AbemaAuthCrypto {
                 mediaToken = null
                 mediaTokenFetchedAtMs = 0L
             }
+            println("AbemaCryptoDebug: Token berhasil disimpan!")
             return token
         } catch (e: Exception) {
-            Log.e(TAG, "Gagal mendapatkan token: ${e.message}")
+            println("AbemaCryptoDebug: [FATAL ERROR] ${e.message}")
+            e.printStackTrace()
             throw IllegalStateException("Gagal total mendapatkan user token", e)
         }
+    }
+
+    suspend fun getUserBearerHeader(forceNew: Boolean = false): String? {
+        val token = runCatching { ensureUserToken(forceNew = forceNew) }.getOrNull() ?: return null
+        return "bearer $token"
     }
 
     suspend fun getMediaToken(invalidate: Boolean = false): String {
         val nowMs = System.currentTimeMillis()
         synchronized(lock) {
             val cached = mediaToken
-            if (!invalidate && !cached.isNullOrBlank() && (nowMs - mediaTokenFetchedAtMs) < MEDIA_TOKEN_TTL_MS) {
+            if (
+                !invalidate &&
+                !cached.isNullOrBlank() &&
+                (nowMs - mediaTokenFetchedAtMs) < MEDIA_TOKEN_TTL_MS
+            ) {
                 return cached
             }
         }
@@ -173,19 +229,26 @@ object AbemaAuthCrypto {
         val resp = app.get(
             url = "$API_BASE/v1/media/token",
             params = mapOf(
-                "osName" to "android", "osVersion" to "6.0.1", "osLang" to "ja_JP",
-                "osTimezone" to "Asia/Tokyo", "appId" to "tv.abema", "appVersion" to "3.27.1",
+                "osName" to "android",
+                "osVersion" to "6.0.1",
+                "osLang" to "ja_JP",
+                "osTimezone" to "Asia/Tokyo",
+                "appId" to "tv.abema",
+                "appVersion" to "3.27.1",
             ),
             headers = mapOf(
                 "Authorization" to "bearer $uToken",
                 "Accept" to "application/json",
-                "Origin" to "https://abema.tv", "Referer" to "https://abema.tv/",
+                "Origin" to "https://abema.tv",
+                "Referer" to "https://abema.tv/",
                 "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             ),
             timeout = 20,
         ).parsedSafe<MediaTokenResponse>()
 
-        val token = resp?.token?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("Failed media token")
+        val token = resp?.token?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Failed to obtain Abema media token")
+
         synchronized(lock) {
             mediaToken = token
             mediaTokenFetchedAtMs = System.currentTimeMillis()
@@ -193,16 +256,99 @@ object AbemaAuthCrypto {
         return token
     }
 
+    suspend fun getMediaBearerHeader(invalidate: Boolean = false): String? {
+        val token = runCatching { getMediaToken(invalidate = invalidate) }.getOrNull() ?: return null
+        return "bearer $token"
+    }
+
+    private fun decodeBase58BigInt(input: String): BigInteger {
+        val base = BigInteger.valueOf(BASE58_ALPHABET.length.toLong())
+        var acc = BigInteger.ZERO
+        for (ch in input.trim()) {
+            val idx = BASE58_ALPHABET.indexOf(ch)
+            require(idx >= 0) { "Invalid Base58 character: $ch" }
+            acc = acc.multiply(base).add(BigInteger.valueOf(idx.toLong()))
+        }
+        return acc
+    }
+
+    fun decodeBase58(input: String): ByteArray {
+        if (input.isEmpty()) return ByteArray(0)
+        var res = BigInteger.ZERO
+        for (c in input) {
+            val digit = BASE58_ALPHABET.indexOf(c)
+            if (digit < 0) throw IllegalArgumentException("Invalid Base58 character: $c")
+            res = res.multiply(BigInteger.valueOf(58)).add(BigInteger.valueOf(digit.toLong()))
+        }
+        var bytes = res.toByteArray()
+        if (bytes.size > 1 && bytes[0] == 0.toByte()) bytes = bytes.copyOfRange(1, bytes.size)
+        if (res.signum() == 0) bytes = ByteArray(0)
+        var leadingZeros = 0
+        for (c in input) { if (c == '1') leadingZeros++ else break }
+        val finalBytes = ByteArray(leadingZeros + bytes.size)
+        System.arraycopy(bytes, 0, finalBytes, leadingZeros, bytes.size)
+        return finalBytes
+    }
+
+    private fun toFixed16BytesBigEndian(value: BigInteger): ByteArray {
+        val raw = value.toByteArray()
+        val out = ByteArray(16)
+        val srcStart = (raw.size - 16).coerceAtLeast(0)
+        val copyLen = raw.size - srcStart
+        val dstStart = 16 - copyLen
+        System.arraycopy(raw, srcStart, out, dstStart, copyLen)
+        return out
+    }
+
+    private fun aesEcbDecrypt16(ciphertext16: ByteArray, key: ByteArray): ByteArray {
+        require(ciphertext16.size == 16) {
+            "Ciphertext must be 16 bytes, got ${ciphertext16.size}"
+        }
+        val cipher = Cipher.getInstance("AES/ECB/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
+        return cipher.doFinal(ciphertext16)
+    }
+
+    suspend fun decryptLicenseKey(ticket: String): ByteArray {
+        require(ticket.isNotBlank()) { "License ticket cannot be blank" }
+
+        val mToken = getMediaToken(invalidate = false)
+        val licResp = app.post(
+            url = LICENSE_URL,
+            params = mapOf("t" to mToken),
+            headers = mapOf(
+                "Content-Type" to "application/json",
+                "Accept" to "application/json",
+                "Origin" to "https://abema.tv",
+                "Referer" to "https://abema.tv/",
+                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            ),
+            json = mapOf(
+                "kv" to "a",
+                "lt" to ticket,
+            ),
+            timeout = 20,
+        ).parsedSafe<LicenseResponse>()
+
+        val kEncoded = licResp?.k?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Missing license key field 'k'")
+        val cid = licResp.cid?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Missing license channel/content id 'cid'")
+
+        val currentDeviceId = synchronized(lock) { deviceId.orEmpty() }
+        val encVideoKey = toFixed16BytesBigEndian(decodeBase58BigInt(kEncoded))
+        val encKey = hmacSha256(
+            H_KEY_BYTES,
+            "$cid$currentDeviceId".toByteArray(StandardCharsets.UTF_8),
+        )
+
+        return aesEcbDecrypt16(encVideoKey, encKey)
+    }
+
     // ========================================================================
     // DEKRIPSI LICENSE HLS (dipanggil oleh proxy)
     // ========================================================================
 
-    /**
-     * Menukar [ticket] dari URI "abematv-license://<ticket>" pada playlist HLS
-     * menjadi key AES-128 (16 byte) yang sudah didekripsi.
-     *
-     * @param cid program/content id episode yang sedang diputar (sama dengan cid pada URL license DASH).
-     */
     suspend fun decryptLicenseKey(ticket: String, cid: String): ByteArray {
         val mediaToken = getMediaToken()
         val uToken = ensureUserToken()
@@ -238,7 +384,6 @@ object AbemaAuthCrypto {
         }
     }
 
-    /** Normalisasi nilai key: hex-32 -> byte, selain itu dianggap base64url. */
     fun decodeKeyString(k: String): ByteArray = when {
         k.length == 32 && k.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' } -> hexToBytes(k)
         else -> try {
@@ -252,30 +397,6 @@ object AbemaAuthCrypto {
     // ALGORITMA DEKRIPSI DARI PYTHON (pydabema)
     // ========================================================================
 
-    private val ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-
-    fun decodeBase58(input: String): ByteArray {
-        if (input.isEmpty()) return ByteArray(0)
-        var res = BigInteger.ZERO
-        for (c in input) {
-            val digit = ALPHABET.indexOf(c)
-            if (digit < 0) throw IllegalArgumentException("Invalid Base58 character: $c")
-            res = res.multiply(BigInteger.valueOf(58)).add(BigInteger.valueOf(digit.toLong()))
-        }
-        var bytes = res.toByteArray()
-        // BigInteger menambah byte 0x00 di depan bila bit tertinggi set — buang.
-        if (bytes.size > 1 && bytes[0] == 0.toByte()) bytes = bytes.copyOfRange(1, bytes.size)
-        // Kasus nilai nol: jangan biarkan satu byte 0x00 tersisa.
-        if (res.signum() == 0) bytes = ByteArray(0)
-        var leadingZeros = 0
-        for (c in input) { if (c == '1') leadingZeros++ else break }
-        val finalBytes = ByteArray(leadingZeros + bytes.size)
-        System.arraycopy(bytes, 0, finalBytes, leadingZeros, bytes.size)
-        return finalBytes
-    }
-
-    /** RC4 via JCE bila tersedia, fallback ke implementasi murni Kotlin
-     *  (Conscrypt/Android baru tidak menjamin provider "RC4"/"ARCFOUR"). */
     private fun rc4Crypt(key: ByteArray, input: ByteArray): ByteArray {
         return try {
             val cipher = Cipher.getInstance("ARCFOUR")
@@ -335,7 +456,6 @@ object AbemaAuthCrypto {
         return cipher.doFinal(data.copyOfRange(0, blockLen))
     }
 
-    // Tabel rahasia dari Python
     private val SECRET_TABLES: Array<ByteArray> = arrayOf(
         byteArrayOf(
             200.toByte(), 196.toByte(), 157.toByte(), 49.toByte(), 219.toByte(), 232.toByte(), 69.toByte(), 76.toByte(),
@@ -419,7 +539,6 @@ object AbemaAuthCrypto {
         }
     }
 
-    /** Versi byte — aman untuk key biner (tidak melalui konversi String). */
     fun aesDecryptBytes(ivHex: String, keyList: ByteArray, ciphertextRaw: ByteArray): ByteArray {
         val iv = hexToBytes(ivHex)
         require(iv.size == 16) { "IV harus 16 byte, dapat ${iv.size}" }
