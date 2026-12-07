@@ -157,7 +157,7 @@ class AbemaVodProvider : MainAPI() {
         var finished = false
 
         while (!finished && allCards.size < limit) {
-            val params = mutableMapOf("limit" to "20", "onlyFree" to "false", "device" to "web")
+            val params = mutableMapOf("limit" to "10", "onlyFree" to "false", "device" to "web")
             next?.let { params["next"] = it }
             val resp = runCatching {
                 app.get("$apiBase/v1/video/featureGenres/$genreId/cards", params = params, headers = headers, timeout = 20).parsedSafe<FeatureCardsResponse>()
@@ -401,14 +401,22 @@ class AbemaVodProvider : MainAPI() {
         // --- METODE 1: DASH CLEARKEY ---
         try {
             val mpdUrl = "$vodCdnBase/program/$episodeId/playlist.mpd"
+            Log.d(TAG, "[DASH] Fetching MPD: $mpdUrl")
             val mpdResp = app.get(mpdUrl, headers = headers).text
+            Log.d(TAG, "[DASH] MPD length=${mpdResp.length}, contains default_KID=${mpdResp.contains("default_KID")}")
 
             val kidRegex = """default_KID="([^"]+)"""".toRegex()
             val kidMatch = kidRegex.find(mpdResp)
 
-            if (kidMatch != null) {
+            if (kidMatch == null) {
+                Log.w(TAG, "[DASH] default_KID tidak ditemukan di MPD. Snippet: ${mpdResp.take(400)}")
+            } else {
                 val kidStr = kidMatch.groupValues[1].replace("-", "")
-                if (kidStr.length == 32) {
+                Log.d(TAG, "[DASH] kidStr=$kidStr (len=${kidStr.length})")
+
+                if (kidStr.length != 32) {
+                    Log.w(TAG, "[DASH] Panjang kidStr bukan 32 hex: $kidStr")
+                } else {
                     val kidB64 = Base64.getUrlEncoder().withoutPadding()
                         .encodeToString(AbemaAuthCrypto.hexToBytes(kidStr))
 
@@ -416,14 +424,21 @@ class AbemaVodProvider : MainAPI() {
                     val licenseUrl = "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=episode"
                     val body = mapOf("kids" to listOf(kidB64), "type" to "temporary")
 
-                    val licJson = app.post(licenseUrl, json = body, headers = headers).text
+                    Log.d(TAG, "[DASH] Requesting license: $licenseUrl with kidB64=$kidB64")
+                    val licResp = app.post(licenseUrl, json = body, headers = headers)
+                    val licJson = licResp.text
+                    Log.d(TAG, "[DASH] License HTTP ${licResp.code}, body=$licJson")
+
                     val rootNode = ObjectMapper().readTree(licJson)
                     val keysNode = rootNode.get("keys")
 
-                    if (keysNode != null && keysNode.isArray && keysNode.size() > 0) {
+                    if (keysNode == null || !keysNode.isArray || keysNode.size() == 0) {
+                        Log.w(TAG, "[DASH] Field 'keys' kosong atau tidak valid pada response lisensi")
+                    } else {
                         val keyObj = keysNode.get(0)
-                        val kVal = keyObj.get("k").asText()
-                        val kidVal = keyObj.get("kid").asText()
+                        val kVal = keyObj.get("k")?.asText().orEmpty()
+                        val kidVal = keyObj.get("kid")?.asText().orEmpty()
+                        Log.d(TAG, "[DASH] Raw keys[0]: kid=$kidVal, k=$kVal")
 
                         var finalK = kVal
                         if (kVal.count { it == '.' } >= 2) {
@@ -433,13 +448,20 @@ class AbemaVodProvider : MainAPI() {
                             val hashIv = parts[2]
 
                             val memberId = AbemaAuthCrypto.getMemberId()
+                            Log.d(TAG, "[DASH] Encrypted k detected. memberId=$memberId, ySlice=$ySlice")
                             if (memberId != null) {
                                 val derivedY = AbemaAuthCrypto.getYKey(kidVal, memberId, ySlice)
                                 finalK = AbemaAuthCrypto.aesDecrypt(hashIv, derivedY, AbemaAuthCrypto.decodeBase58(kSlice))
+                                Log.d(TAG, "[DASH] Decrypted finalK=$finalK (len=${finalK.length})")
+                            } else {
+                                Log.w(TAG, "[DASH] memberId null, tidak bisa memanggil getYKey")
+                                finalK = ""
                             }
                         }
 
-                        if (finalK.isNotEmpty()) {
+                        if (finalK.isEmpty()) {
+                            Log.w(TAG, "[DASH] finalK kosong setelah pemrosesan")
+                        } else {
                             val finalKb64 = if (finalK.length == 32 && finalK.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
                                 Base64.getUrlEncoder().withoutPadding()
                                     .encodeToString(AbemaAuthCrypto.hexToBytes(finalK))
@@ -447,7 +469,7 @@ class AbemaVodProvider : MainAPI() {
                                 finalK
                             }
 
-                            Log.d(TAG, "DASH ClearKey: KID=$kidB64, KEY=$finalKb64")
+                            Log.d(TAG, "[DASH] Sending link -> KID=$kidB64, KEY=$finalKb64")
 
                             callback(
                                 newDrmExtractorLink(
@@ -464,7 +486,7 @@ class AbemaVodProvider : MainAPI() {
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Gagal DASH: ${e.message}")
+            Log.e(TAG, "[DASH] Gagal DASH: ${e.javaClass.simpleName}: ${e.message}", e)
         }
 
         // --- METODE 2: HLS PROXY (FALLBACK) ---
