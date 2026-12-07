@@ -3,10 +3,11 @@ package com.abemavod
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.app
-import com.lagradost.nicehttp.RequestBodyTypes // Import yang benar
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.RequestBody.Companion.toRequestBody
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.math.BigInteger
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.time.ZoneOffset
@@ -38,11 +39,6 @@ object AbemaAuthCrypto {
     @Volatile private var mediaToken: String? = null
     @Volatile private var mediaTokenFetchedAtMs: Long = 0L
     private const val MEDIA_TOKEN_TTL_MS = 300_000L
-
-    private data class AuthPayload(
-        @JsonProperty("deviceId") val deviceId: String,
-        @JsonProperty("applicationKeySecret") val applicationKeySecret: String,
-    )
 
     private data class UserAuthResponse(
         @JsonProperty("token") val token: String? = null,
@@ -128,43 +124,49 @@ object AbemaAuthCrypto {
 
         val newDeviceId = UUID.randomUUID().toString()
         val aks = generateAks(newDeviceId)
-        val payload = AuthPayload(newDeviceId, aks)
-
-        // 1. Serialisasi JSON secara manual ke String
-        val jsonBody = ObjectMapper().writeValueAsString(payload)
         
-        // 2. Cetak log untuk memastikan format JSON persis
-        println("AbemaCryptoDebug: ========== REQUEST START ==========")
+        // Persis seperti di dalam tanda kutip tunggal curl: ada spasi setelah : dan ,
+        val jsonBody = "{\"deviceId\": \"$newDeviceId\", \"applicationKeySecret\": \"$aks\"}"
+
+        println("AbemaCryptoDebug: ========== REQUEST START (HttpURLConnection) ==========")
         println("AbemaCryptoDebug: URL: $API_BASE/v1/users")
         println("AbemaCryptoDebug: Body: $jsonBody")
-        println("AbemaCryptoDebug: ========== REQUEST END ==========")
-
-        val headers = mapOf(
-            "Content-Type" to "application/json", // Paksa content-type murni
-            "Accept" to "application/json",
-            "Origin" to "https://abema.tv",
-            "Referer" to "https://abema.tv/",
-            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept-Language" to "ja,en-US;q=0.9,en;q=0.8",
-            "X-Abema-PAT" to "web"
-        )
 
         try {
-            // 3. Gunakan requestBody untuk mengirim raw string JSON
-            val response = app.post(
-                url = "$API_BASE/v1/users",
-                headers = headers,
-                requestBody = jsonBody.toRequestBody(RequestBodyTypes.JSON.toMediaTypeOrNull()),
-                timeout = 20,
-            )
-            
-            println("AbemaCryptoDebug: HTTP Status Code: ${response.code}")
-            
-            val rawBody = response.text
-            println("AbemaCryptoDebug: Response Body: $rawBody")
+            val (responseCode, rawBody) = withContext(Dispatchers.IO) {
+                val url = URL("$API_BASE/v1/users")
+                val conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.connectTimeout = 20000
+                conn.readTimeout = 20000
 
-            if (response.code != 200) {
-                throw IllegalStateException("HTTP Error ${response.code}: $rawBody")
+                // Header tanpa X-Abema-PAT, persis seperti skrip Python yang sukses
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("Accept", "application/json")
+                conn.setRequestProperty("Origin", "https://abema.tv")
+                conn.setRequestProperty("Referer", "https://abema.tv/")
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                conn.setRequestProperty("Accept-Language", "ja,en-US;q=0.9,en;q=0.8")
+
+                // Tulis body ke stream (ini memastikan byte-nya 100% sama)
+                val bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+                conn.setFixedLengthStreamingMode(bodyBytes.size)
+                conn.outputStream.use { it.write(bodyBytes) }
+
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                
+                Pair(code, body)
+            }
+
+            println("AbemaCryptoDebug: HTTP Status Code: $responseCode")
+            println("AbemaCryptoDebug: Response Body: $rawBody")
+            println("AbemaCryptoDebug: ========== REQUEST END ==========")
+
+            if (responseCode != 200) {
+                throw IllegalStateException("HTTP Error $responseCode: $rawBody")
             }
 
             val parsed = ObjectMapper().readValue(rawBody, UserAuthResponse::class.java)
