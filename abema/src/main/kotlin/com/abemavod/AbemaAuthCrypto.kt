@@ -3,6 +3,8 @@ package com.abemavod
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.utils.RequestBodyTypes
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import java.time.Instant
@@ -36,7 +38,6 @@ object AbemaAuthCrypto {
     @Volatile private var mediaTokenFetchedAtMs: Long = 0L
     private const val MEDIA_TOKEN_TTL_MS = 300_000L
 
-    // KUNCI 1: Gunakan Data Class untuk Payload agar format JSON valid dan presisi
     private data class AuthPayload(
         @JsonProperty("deviceId") val deviceId: String,
         @JsonProperty("applicationKeySecret") val applicationKeySecret: String,
@@ -128,28 +129,32 @@ object AbemaAuthCrypto {
         val aks = generateAks(newDeviceId)
         val payload = AuthPayload(newDeviceId, aks)
 
+        // 1. Serialisasi JSON secara manual ke String
+        val jsonBody = ObjectMapper().writeValueAsString(payload)
+        
+        // 2. Cetak log untuk memastikan format JSON persis
+        println("AbemaCryptoDebug: ========== REQUEST START ==========")
+        println("AbemaCryptoDebug: URL: $API_BASE/v1/users")
+        println("AbemaCryptoDebug: Body: $jsonBody")
+        println("AbemaCryptoDebug: ========== REQUEST END ==========")
+
         val headers = mapOf(
-            "Content-Type" to "application/json", // KUNCI 2: Paksa content-type tanpa charset
+            "Content-Type" to "application/json", // Paksa content-type murni
             "Accept" to "application/json",
             "Origin" to "https://abema.tv",
             "Referer" to "https://abema.tv/",
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept-Language" to "ja,en-US;q=0.9,en;q=0.8"
+            "Accept-Language" to "ja,en-US;q=0.9,en;q=0.8",
+            // Opsional: Tambahkan X-Abema-PAT jika diperlukan
+            "X-Abema-PAT" to "web"
         )
 
-        // KUNCI 3: Cetak Semua Request ke Logcat untuk Inspeksi
-        println("AbemaCryptoDebug: ========== REQUEST START ==========")
-        println("AbemaCryptoDebug: URL: $API_BASE/v1/users")
-        headers.forEach { (k, v) -> println("AbemaCryptoDebug: Header -> $k: $v") }
-        val jsonBody = ObjectMapper().writeValueAsString(payload)
-        println("AbemaCryptoDebug: Body: $jsonBody")
-        println("AbemaCryptoDebug: ========== REQUEST END ==========")
-
         try {
+            // 3. Gunakan requestBody untuk mengirim raw string JSON
             val response = app.post(
                 url = "$API_BASE/v1/users",
                 headers = headers,
-                json = payload, // Kirim objek, bukan map
+                requestBody = jsonBody.toRequestBody(RequestBodyTypes.JSON.toMediaTypeOrNull()),
                 timeout = 20,
             )
             
