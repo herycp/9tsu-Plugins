@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ShowStatus
@@ -46,7 +47,7 @@ class AbemaVodProvider : MainAPI() {
 
     private val apiBase = "https://api.abema.io"
     private val vodCdnBase = "https://vod-abematv.akamaized.net"
-    private val TAG = "AbemaDebug"
+    private val TAG = "AbemaComprehensive"
 
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -55,28 +56,47 @@ class AbemaVodProvider : MainAPI() {
         "Referer" to "https://abema.tv/",
     )
 
-    // --- Global Proxy & Cache Variables ---
+    // --- PROXY CACHE & SESSION ---
     private var proxyServer: ServerSocket? = null
     private var proxyPort: Int = -1
     private val executor = Executors.newFixedThreadPool(10)
-    
-    // Cache untuk menyimpan Key agar tidak dekripsi berulang
     private val decryptedKeyCache = Collections.synchronizedMap(object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean {
-            return size > 128 // Maksimal 128 kunci
-        }
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 128
     })
     private val keyDecryptLock = Any()
-
-    // Sesi Proxy
     private data class SessionEntry(val ticket: String, val createdAtMs: Long)
     private val sessionEntries = ConcurrentHashMap<String, SessionEntry>()
-    private val sessionTtlMs = 30 * 60 * 1000L // 30 Menit
+    private val sessionTtlMs = 30 * 60 * 1000L
 
-    // --- Paginasi Variables ---
-    companion object {
-        private val genreIdMap = ConcurrentHashMap<String, String>() // Nama -> ID
-        private val genreNextCursor = ConcurrentHashMap<String, String>() // "ID|Nama" -> Cursor
+    // --- PAGINASI STATE ---
+    private val genreIdMap = ConcurrentHashMap<String, String>()
+    private val genreNextCursor = ConcurrentHashMap<String, String>()
+
+    // ====================================================================
+    // KUNCI PERBAIKAN: Definisikan mainPage secara dinamis (runBlocking)
+    // ====================================================================
+    override val mainPage = runBlocking {
+        try {
+            val token = AbemaAuthCrypto.ensureUserToken()
+            val resp = app.get(
+                "$apiBase/v1/video/genres", 
+                params = mapOf("subscriptionType" to "basic", "device" to "web", "genreStructured" to "true"),
+                headers = defaultHeaders + ("Authorization" to "bearer $token")
+            ).parsedSafe<GenresResponse>()
+            
+            val pages = resp?.genres?.mapNotNull { 
+                val id = it.id ?: return@mapNotNull null
+                val name = it.name ?: return@mapNotNull null
+                MainPageData(name, id) // Cloudstream akan membaca Name dan Data(ID)
+            } ?: emptyList()
+
+            // Simpan ke map agar bisa diakses oleh getMainPage
+            pages.forEach { genreIdMap[it.name] = it.data ?: "" }
+            pages
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal memuat mainPage: ${e.message}")
+            emptyList()
+        }
     }
 
     // --- Data Classes ---
@@ -193,33 +213,39 @@ class AbemaVodProvider : MainAPI() {
         return Pair(allCards.take(limit), next)
     }
 
-    // --- PAGINASI BERANDA & VIEW ALL ---
+    // ====================================================================
+    // GET MAIN PAGE: Beranda & View All
+    // ====================================================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        Log.e(TAG, "-------------------------------------------------------")
+        Log.e(TAG, "TERPICU: getMainPage(page=$page, request.name='${request.name}', request.data='${request.data}')")
+        Log.e(TAG, "-------------------------------------------------------")
+
         val headers = authorizedApiHeaders()
         val sections = mutableListOf<HomePageList>()
 
-        val genresResp = runCatching {
-            app.get("$apiBase/v1/video/genres", params = mapOf("subscriptionType" to "basic", "device" to "web", "genreStructured" to "true"), headers = headers, timeout = 20).parsedSafe<GenresResponse>()
-        }.getOrNull()
-
-        if (genresResp == null || genresResp.genres.isEmpty()) return newHomePageResponse(emptyList(), hasNext = false)
-
-        // 1. HALAMAN UTAMA (Memuat semua kategori)
+        // 1. HALAMAN UTAMA (Beranda - Memuat 1 Baris Pertama untuk Semua Kategori)
         if (request.name.isNullOrBlank()) {
             if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
 
-            for (genre in genresResp.genres) {
+            Log.e(TAG, "MODE: Memuat Beranda Utama (Page 1)")
+            
+            // Ambil semua genre dari API
+            val genresResp = runCatching {
+                app.get("$apiBase/v1/video/genres", params = mapOf("subscriptionType" to "basic", "device" to "web", "genreStructured" to "true"), headers = headers, timeout = 20).parsedSafe<GenresResponse>()
+            }.getOrNull()
+            val genres = genresResp?.genres ?: emptyList()
+
+            for (genre in genres) {
                 val gid = genre.id?.trim().orEmpty()
                 val gname = genre.name?.trim().orEmpty()
                 if (gid.isEmpty() || gname.isEmpty()) continue
 
-                genreIdMap[gname] = gid
                 val cacheKey = "$gid|$gname"
                 
+                // Ambil 20 item pertama
                 val (cards, nextCursor) = fetchGenreCards(gid, headers, limit = 20, startCursor = null)
-                
-                // Simpan cursor dengan kunci unik
-                genreNextCursor[cacheKey] = nextCursor ?: "" 
+                genreNextCursor[cacheKey] = nextCursor ?: ""
 
                 val searchItems = cards.mapNotNull { card ->
                     val sid = card.seriesId?.trim().orEmpty()
@@ -234,24 +260,33 @@ class AbemaVodProvider : MainAPI() {
                     sections.add(HomePageList(name = gname, list = searchItems, isHorizontalImages = false))
                 }
             }
+            // Beranda tidak perlu di-scroll, biarkan View All yang mengambil alih
             return newHomePageResponse(list = sections, hasNext = false)
         }
 
-        // 2. HALAMAN VIEW ALL (Paginasi / Scroll ke bawah)
+        // 2. HALAMAN VIEW ALL (Scroll ke bawah)
         val genreName = request.name
-        val genreId = genreIdMap[genreName] ?: return newHomePageResponse(emptyList(), hasNext = false)
+        val genreId = request.data ?: genreIdMap[genreName] ?: return newHomePageResponse(emptyList(), hasNext = false)
         val cacheKey = "$genreId|$genreName"
 
+        Log.e(TAG, "MODE: View All '$genreName' (ID: $genreId) | Halaman: $page")
+
+        // Ambil cursor. Jika page=1, cursor=null. Jika page>1, ambil dari cache.
         val cursor = if (page == 1) null else genreNextCursor[cacheKey]?.takeIf { it.isNotEmpty() }
         
         if (page > 1 && cursor == null) {
+            Log.e(TAG, "Cursor kosong untuk halaman $page. Menghentikan.")
             return newHomePageResponse(emptyList(), hasNext = false)
         }
 
+        Log.e(TAG, "Menggunakan Cursor: ${cursor ?: "NULL (Halaman Pertama)"}")
+        
+        // Ambil data
         val (cards, nextCursor) = fetchGenreCards(genreId, headers, limit = 20, startCursor = cursor)
         
-        // Perbarui cursor baru
+        // Simpan cursor baru
         genreNextCursor[cacheKey] = nextCursor ?: ""
+        Log.e(TAG, "Menyimpan Cursor Baru: ${nextCursor ?: "HABIS"}")
 
         val searchItems = cards.mapNotNull { card ->
             val sid = card.seriesId?.trim().orEmpty()
@@ -263,7 +298,11 @@ class AbemaVodProvider : MainAPI() {
         }
 
         val hasNext = !nextCursor.isNullOrBlank() && searchItems.isNotEmpty()
-        sections.add(HomePageList(name = genreName, list = searchItems, isHorizontalImages = false))
+        Log.e(TAG, "ViewAll Hasil: ${searchItems.size} item dimuat. HasNext: $hasNext")
+
+        if (searchItems.isNotEmpty()) {
+            sections.add(HomePageList(name = genreName, list = searchItems, isHorizontalImages = false))
+        }
 
         return newHomePageResponse(list = sections, hasNext = hasNext)
     }
@@ -335,6 +374,7 @@ class AbemaVodProvider : MainAPI() {
         return termsList.any { it.onDemandType == 3 }
     }
 
+    // --- LOAD DETAIL ---
     override suspend fun load(url: String): LoadResponse {
         val seriesId = url.substringAfter("/video/title/").substringBefore("?").substringBefore("/").trim()
         val headers = authorizedApiHeaders()
@@ -431,7 +471,7 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
-    // --- PROXY LOKAL DENGAN MANAJEMEN KONEKSI & CACHE ---
+    // --- PROXY LOKAL ---
     private fun ensureProxyStarted() {
         synchronized(this) {
             if (proxyServer != null) return
@@ -448,7 +488,7 @@ class AbemaVodProvider : MainAPI() {
                             val client = proxyServer?.accept() ?: break
                             executor.execute {
                                 try {
-                                    client.soTimeout = 10000 // Timeout koneksi
+                                    client.soTimeout = 10000
                                     val input = client.getInputStream().bufferedReader()
                                     val requestLine = input.readLine() ?: return@execute
                                     val method = requestLine.split(" ")[0]
@@ -467,7 +507,6 @@ class AbemaVodProvider : MainAPI() {
                                             conn.connectTimeout = 10000
                                             conn.readTimeout = 15000
                                             conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                            // PERBAIKAN: Gunakan runBlocking untuk memanggil fungsi suspend di thread
                                             conn.setRequestProperty("Authorization", runBlocking { authorizedApiHeaders() }["Authorization"] ?: "")
                                             
                                             val text = conn.inputStream.bufferedReader().use { it.readText() }
@@ -481,7 +520,6 @@ class AbemaVodProvider : MainAPI() {
                                                     val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
                                                     val ticket = ticketRegex.find(l)?.groupValues?.get(1)
                                                     if (ticket != null) {
-                                                        // Dekripsi dengan Cache & Lock
                                                         val keyBytes = synchronized(keyDecryptLock) {
                                                             decryptedKeyCache.getOrPut(ticket) {
                                                                 runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket) }
@@ -540,7 +578,6 @@ class AbemaVodProvider : MainAPI() {
                                             conn.connectTimeout = 10000
                                             conn.readTimeout = 15000
                                             conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                            // PERBAIKAN: Gunakan runBlocking
                                             conn.setRequestProperty("Authorization", runBlocking { authorizedApiHeaders() }["Authorization"] ?: "")
                                             
                                             val code = conn.responseCode
