@@ -56,6 +56,10 @@ class AbemaVodProvider : MainAPI() {
     private val keyStore = ConcurrentHashMap<String, ByteArray>()
     private val executor = Executors.newFixedThreadPool(10)
 
+    // --- Variabel untuk Paginasi Kategori (Scroll) ---
+    private val genreIdMap = ConcurrentHashMap<String, String>() // Nama -> ID Genre
+    private val genreNextCursor = ConcurrentHashMap<String, String>() // Nama -> Cursor Next Page
+
     // --- Data Classes ---
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ThumbComponent(
@@ -100,7 +104,6 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("episodeGroups") val episodeGroups: List<EpisodeGroupItem> = emptyList(),
     )
     
-    // UPDATE: Tambahkan thumbComponent di ContentListSeriesResponse
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ContentListSeriesResponse(
         @JsonProperty("title") val title: String? = null,
@@ -135,64 +138,114 @@ class AbemaVodProvider : MainAPI() {
         return if (!token.isNullOrBlank()) defaultHeaders + ("Authorization" to "bearer $token") else defaultHeaders
     }
 
-    private suspend fun fetchGenreCards(genreId: String, headers: Map<String, String>, limit: Int = 20): List<CardItem> {
+    // Mengambil kartu genre dengan cursor (untuk paginasi)
+    private suspend fun fetchGenreCards(
+        genreId: String, 
+        headers: Map<String, String>, 
+        limit: Int = 20,
+        startCursor: String? = null
+    ): Pair<List<CardItem>, String?> {
         val allCards = mutableListOf<CardItem>()
-        var next: String? = null
+        var next: String? = startCursor
         var finished = false
 
         while (!finished && allCards.size < limit) {
             val params = mutableMapOf("limit" to (limit - allCards.size).coerceAtLeast(1).toString(), "onlyFree" to "true", "device" to "web")
             next?.let { params["next"] = it }
-            val resp = runCatching { app.get("$apiBase/v1/video/featureGenres/$genreId/cards", params = params, headers = headers, timeout = 20).parsedSafe<FeatureCardsResponse>() }.getOrNull()
+            
+            val resp = runCatching { 
+                app.get("$apiBase/v1/video/featureGenres/$genreId/cards", params = params, headers = headers, timeout = 20).parsedSafe<FeatureCardsResponse>() 
+            }.getOrNull()
 
             val cards = resp?.cards.orEmpty()
-            if (cards.isEmpty()) finished = true else {
+            if (cards.isEmpty()) {
+                finished = true
+                next = null
+            } else {
                 allCards.addAll(cards)
                 val n = resp?.paging?.next
-                if (n.isNullOrBlank() || n == next) finished = true else next = n
+                if (n.isNullOrBlank() || n == next) {
+                    finished = true
+                    next = null
+                } else {
+                    next = n
+                }
             }
         }
-        return allCards.take(limit)
+        return Pair(allCards.take(limit), next)
     }
 
-    // UPDATE: Paginasi Halaman Utama
+    // --- UPDATE: PAGINASI BERANDA & KATEGORI ---
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val headers = authorizedApiHeaders()
         val sections = mutableListOf<HomePageList>()
 
-        val genresResp = runCatching {
-            app.get("$apiBase/v1/video/genres", params = mapOf("subscriptionType" to "basic", "device" to "web", "genreStructured" to "true"), headers = headers, timeout = 20).parsedSafe<GenresResponse>()
-        }.getOrNull()
+        // 1. JIKA request.name KOSONG (Memuat Beranda Utama)
+        if (request.name.isNullOrBlank()) {
+            if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
 
-        if (genresResp == null || genresResp.genres.isEmpty()) return newHomePageResponse(emptyList(), hasNext = false)
+            val genresResp = runCatching {
+                app.get("$apiBase/v1/video/genres", params = mapOf("subscriptionType" to "basic", "device" to "web", "genreStructured" to "true"), headers = headers, timeout = 20).parsedSafe<GenresResponse>()
+            }.getOrNull()
 
-        // Paginasi genre: 3 genre per halaman (misal Hal 1: Anime/New, Hal 2: Variety/Drama, Hal 3: News, dll)
-        val genresPerPage = 3
-        val startIndex = (page - 1) * genresPerPage
-        if (startIndex >= genresResp.genres.size) return newHomePageResponse(emptyList(), hasNext = false)
+            if (genresResp == null || genresResp.genres.isEmpty()) return newHomePageResponse(emptyList(), hasNext = false)
 
-        val genresToLoad = genresResp.genres.drop(startIndex).take(genresPerPage)
-        val hasNext = (startIndex + genresPerPage) < genresResp.genres.size
+            // Muat SEMUA Kategori ke Beranda
+            for (genre in genresResp.genres) {
+                val gid = genre.id?.trim().orEmpty()
+                val gname = genre.name?.trim().orEmpty()
+                if (gid.isEmpty() || gname.isEmpty()) continue
 
-        for (genre in genresToLoad) {
-            val gid = genre.id?.trim().orEmpty()
-            val gname = genre.name?.trim().orEmpty()
-            if (gid.isEmpty() || gname.isEmpty()) continue
+                genreIdMap[gname] = gid // Simpan nama ke ID
 
-            val cards = fetchGenreCards(gid, headers, limit = 20)
-            val searchItems = cards.mapNotNull { card ->
-                val sid = card.seriesId?.trim().orEmpty()
-                val title = card.title?.trim().orEmpty()
-                if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
-                newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
-                    this.posterUrl = card.thumbComponent?.toUrl() 
+                // Ambil 20 item awal
+                val (cards, nextCursor) = fetchGenreCards(gid, headers, limit = 20, startCursor = null)
+                genreNextCursor[gname] = nextCursor ?: "" // Simpan cursor untuk View All
+
+                val searchItems = cards.mapNotNull { card ->
+                    val sid = card.seriesId?.trim().orEmpty()
+                    val title = card.title?.trim().orEmpty()
+                    if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
+                    newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
+                        this.posterUrl = card.thumbComponent?.toUrl() 
+                    }
+                }
+                
+                if (searchItems.isNotEmpty()) {
+                    sections.add(HomePageList(name = gname, list = searchItems, isHorizontalImages = false))
                 }
             }
-            if (searchItems.isNotEmpty()) {
-                sections.add(HomePageList(name = gname, list = searchItems, isHorizontalImages = false))
+            return newHomePageResponse(list = sections, hasNext = false)
+        }
+
+        // 2. JIKA request.name ADA (User klik "View All" / Panah pada Kategori)
+        val genreName = request.name
+        val genreId = genreIdMap[genreName] ?: return newHomePageResponse(emptyList(), hasNext = false)
+
+        // Tentukan cursor yang akan dipakai
+        // Jika page 1, ambil dari awal. Jika page > 1, ambil dari cursor sebelumnya.
+        val cursor = if (page == 1) null else genreNextCursor[genreName]?.takeIf { it.isNotEmpty() }
+        
+        // Jika minta halaman > 1 tapi cursor kosong, berarti sudah habis
+        if (page > 1 && cursor == null) return newHomePageResponse(emptyList(), hasNext = false)
+
+        val (cards, nextCursor) = fetchGenreCards(genreId, headers, limit = 20, startCursor = cursor)
+        
+        // Simpan cursor baru untuk halaman selanjutnya
+        genreNextCursor[genreName] = nextCursor ?: ""
+
+        val searchItems = cards.mapNotNull { card ->
+            val sid = card.seriesId?.trim().orEmpty()
+            val title = card.title?.trim().orEmpty()
+            if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
+            newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
+                this.posterUrl = card.thumbComponent?.toUrl() 
             }
         }
-        
+
+        val hasNext = !nextCursor.isNullOrBlank()
+        sections.add(HomePageList(name = genreName, list = searchItems, isHorizontalImages = false))
+
         return newHomePageResponse(list = sections, hasNext = hasNext)
     }
 
@@ -228,6 +281,7 @@ class AbemaVodProvider : MainAPI() {
         }.getOrNull()
 
         val title = seriesInfo?.title?.takeIf { it.isNotBlank() } ?: seriesId
+        // Ambil poster untuk halaman deskripsi
         val poster = seriesInfo?.thumbComponent?.toUrl() ?: seriesInfo?.thumbPortraitComponent?.toUrl()
         val episodes = mutableListOf<Episode>()
         var epCounter = 1
@@ -307,15 +361,14 @@ class AbemaVodProvider : MainAPI() {
             }
         }
 
-        // UPDATE: Memasukkan posterUrl agar muncul di halaman deskripsi
         return newTvSeriesLoadResponse(name = title, url = "$mainUrl/video/title/$seriesId", type = TvType.TvSeries, episodes = episodes) {
             this.plot = seriesInfo?.content
-            this.posterUrl = poster
+            this.posterUrl = poster // Memasukkan poster
             this.showStatus = ShowStatus.Completed
         }
     }
 
-    // --- LOAD LINKS DENGAN PROXY LOCAL YANG MENERUSKAN SEMUA PERMINTAAN ---
+    // --- LOAD LINKS DENGAN PROXY LOCAL ---
     override suspend fun loadLinks(
         data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
     ): Boolean {
