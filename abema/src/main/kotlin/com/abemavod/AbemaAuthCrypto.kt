@@ -3,7 +3,8 @@ package com.abemavod
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream3.utils.RequestBodyTypes
+import com.lagradost.nicehttp.RequestBodyTypes // Import yang benar
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
@@ -145,7 +146,6 @@ object AbemaAuthCrypto {
             "Referer" to "https://abema.tv/",
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Accept-Language" to "ja,en-US;q=0.9,en;q=0.8",
-            // Opsional: Tambahkan X-Abema-PAT jika diperlukan
             "X-Abema-PAT" to "web"
         )
 
