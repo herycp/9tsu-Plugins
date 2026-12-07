@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ShowStatus
@@ -25,6 +26,8 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedOutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -32,6 +35,8 @@ import java.net.ServerSocket
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.Base64
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -47,7 +52,8 @@ class AbemaVodProvider : MainAPI() {
 
     private val apiBase = "https://api.abema.io"
     private val vodCdnBase = "https://vod-abematv.akamaized.net"
-    private val TAG = "AbemaDash"
+    private val clearKeyUuid = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b")
+    private val TAG = "AbemaVodProvider"
 
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -60,17 +66,82 @@ class AbemaVodProvider : MainAPI() {
     private var proxyServer: ServerSocket? = null
     private var proxyPort: Int = -1
     private val executor = Executors.newFixedThreadPool(10)
-    private val decryptedKeyCache = Collections.synchronizedMap(object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 128
-    })
+    private val decryptedKeyCache = Collections.synchronizedMap(
+        object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
+                size > 128
+        }
+    )
     private val keyDecryptLock = Any()
     private data class SessionEntry(val ticket: String, val createdAtMs: Long)
     private val sessionEntries = ConcurrentHashMap<String, SessionEntry>()
     private val sessionTtlMs = 30 * 60 * 1000L
 
-    // --- PAGINASI CACHE ---
+    // --- PAGINASI STATE ---
     private val genreIdMap = ConcurrentHashMap<String, String>()
     private val genreNextCursor = ConcurrentHashMap<String, String>()
+
+    // ============================================================
+    //  LOGGING HELPERS
+    // ============================================================
+    private fun pv(s: String?, n: Int = 40): String {
+        if (s == null) return "null"
+        return if (s.length <= n) "$s (len=${s.length})" else "${s.take(n)}... (len=${s.length})"
+    }
+
+    private fun hx(b: ByteArray?, maxBytes: Int = 32): String {
+        if (b == null) return "null"
+        val take = minOf(b.size, maxBytes)
+        val hex = (0 until take).joinToString("") { "%02x".format(b[it].toInt() and 0xFF) }
+        return if (b.size <= maxBytes) "$hex (${b.size}b)" else "$hex... (${b.size}b)"
+    }
+
+    private fun maskSecret(s: String?, keep: Int = 6): String {
+        if (s.isNullOrBlank()) return "null/empty"
+        if (s.length <= keep * 2) return "***"
+        return "${s.take(keep)}…${s.takeLast(keep)} (len=${s.length})"
+    }
+
+    private fun logHeader(tag: String, msg: String) =
+        Log.d(TAG, "=== [$tag] $msg ===")
+
+    private fun logStep(tag: String, msg: String) =
+        Log.d(TAG, "  [$tag] $msg")
+
+    // ============================================================
+
+    override val mainPage: List<MainPageData> = runBlocking {
+        try {
+            Log.d(TAG, "[MAIN] Memuat mainPage...")
+            val token = AbemaAuthCrypto.ensureUserToken()
+            Log.d(TAG, "[MAIN] token=${maskSecret(token)}")
+
+            val resp = app.get(
+                "$apiBase/v1/video/genres",
+                params = mapOf(
+                    "subscriptionType" to "basic",
+                    "device" to "web",
+                    "genreStructured" to "true",
+                ),
+                headers = defaultHeaders + ("Authorization" to "bearer $token"),
+                timeout = 20,
+            ).parsedSafe<GenresResponse>()
+
+            val pages = resp?.genres?.mapNotNull { genre ->
+                val id = genre.id?.trim().orEmpty()
+                val gName = genre.name?.trim().orEmpty()
+                if (id.isEmpty() || gName.isEmpty()) return@mapNotNull null
+                genreIdMap[gName] = id
+                MainPageData(gName, id)
+            } ?: emptyList()
+
+            Log.d(TAG, "[MAIN] ${pages.size} genre dimuat")
+            pages
+        } catch (e: Exception) {
+            Log.e(TAG, "[MAIN] Gagal memuat mainPage: ${e.message}", e)
+            emptyList()
+        }
+    }
 
     // --- Data Classes ---
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -89,12 +160,19 @@ class AbemaVodProvider : MainAPI() {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class GenreItem(@JsonProperty("id") val id: String? = null, @JsonProperty("name") val name: String? = null)
+    private data class GenreItem(
+        @JsonProperty("id") val id: String? = null,
+        @JsonProperty("name") val name: String? = null,
+    )
+
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class GenresResponse(@JsonProperty("genres") val genres: List<GenreItem> = emptyList())
+    private data class GenresResponse(
+        @JsonProperty("genres") val genres: List<GenreItem> = emptyList(),
+    )
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class Paging(@JsonProperty("next") val next: String? = null)
-    
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class CardItem(
         @JsonProperty("seriesId") val seriesId: String? = null,
@@ -102,21 +180,26 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
         @JsonProperty("thumbPortraitComponent") val thumbPortraitComponent: ThumbComponent? = null,
     )
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class FeatureCardsResponse(
         @JsonProperty("cards") val cards: List<CardItem> = emptyList(),
         @JsonProperty("paging") val paging: Paging? = null,
     )
-    
+
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class EpisodeGroupItem(@JsonProperty("id") val id: String? = null, @JsonProperty("name") val name: String? = null)
+    private data class EpisodeGroupItem(
+        @JsonProperty("id") val id: String? = null,
+        @JsonProperty("name") val name: String? = null,
+    )
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class SeasonItem(
         @JsonProperty("id") val id: String? = null,
         @JsonProperty("sequence") val sequence: Int? = null,
         @JsonProperty("episodeGroups") val episodeGroups: List<EpisodeGroupItem> = emptyList(),
     )
-    
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ContentListSeriesResponse(
         @JsonProperty("title") val title: String? = null,
@@ -125,13 +208,19 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("thumbPortraitComponent") val thumbPortraitComponent: ThumbComponent? = null,
         @JsonProperty("seasons") val seasons: List<SeasonItem> = emptyList(),
     )
-    
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class TermItem(@JsonProperty("onDemandType") val onDemandType: Int? = null)
+
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class EpisodeMetaItem(@JsonProperty("title") val title: String? = null, @JsonProperty("content") val content: String? = null)
+    private data class EpisodeMetaItem(
+        @JsonProperty("title") val title: String? = null,
+        @JsonProperty("content") val content: String? = null,
+    )
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class VideoMetaItem(@JsonProperty("terms") val terms: List<TermItem> = emptyList())
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ProgramEntry(
         @JsonProperty("id") val id: String? = null,
@@ -140,37 +229,92 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("terms") val terms: List<TermItem> = emptyList(),
         @JsonProperty("thumbComponent") val thumbComponent: ThumbComponent? = null,
     )
+
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class SeriesProgramsResponse(@JsonProperty("programs") val programs: List<ProgramEntry> = emptyList())
+    private data class SeriesProgramsResponse(
+        @JsonProperty("programs") val programs: List<ProgramEntry> = emptyList(),
+    )
+
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class EpisodeGroupContentsResponse(@JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList())
+    private data class EpisodeGroupContentsResponse(
+        @JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList(),
+    )
 
     private suspend fun authorizedApiHeaders(): Map<String, String> {
         val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
-        return if (!token.isNullOrBlank()) defaultHeaders + ("Authorization" to "bearer $token") else defaultHeaders
+        return if (!token.isNullOrBlank()) {
+            defaultHeaders + ("Authorization" to "bearer $token")
+        } else {
+            Log.w(TAG, "[AUTH] Token kosong, lanjut tanpa Authorization header")
+            defaultHeaders
+        }
     }
 
-    private suspend fun fetchGenreCards(genreId: String, headers: Map<String, String>, limit: Int = 20, startCursor: String? = null): Pair<List<CardItem>, String?> {
+    private suspend fun fetchGenreCards(
+        genreId: String,
+        headers: Map<String, String>,
+        limit: Int = 10,
+        startCursor: String? = null,
+    ): Pair<List<CardItem>, String?> {
         val allCards = mutableListOf<CardItem>()
         var next: String? = startCursor
         var finished = false
+        val pageLimit = limit.coerceAtLeast(1).toString()
+
+        Log.d(TAG, "[GENRE] fetch genre=$genreId limit=$limit cursor=${pv(next)}")
 
         while (!finished && allCards.size < limit) {
-            val params = mutableMapOf("limit" to "20", "onlyFree" to "false", "device" to "web")
+            val params = mutableMapOf(
+                "limit" to pageLimit,
+                "onlyFree" to "false",
+                "device" to "web",
+            )
             next?.let { params["next"] = it }
-            val resp = runCatching { 
-                app.get("$apiBase/v1/video/featureGenres/$genreId/cards", params = params, headers = headers, timeout = 20).parsedSafe<FeatureCardsResponse>() 
+
+            val resp = runCatching {
+                app.get(
+                    "$apiBase/v1/video/featureGenres/$genreId/cards",
+                    params = params,
+                    headers = headers,
+                    timeout = 20,
+                ).parsedSafe<FeatureCardsResponse>()
+            }.onFailure {
+                Log.w(TAG, "[GENRE] fetch gagal: ${it.message}")
             }.getOrNull()
 
             val cards = resp?.cards.orEmpty()
-            if (cards.isEmpty()) { finished = true; next = null } else {
+            Log.d(TAG, "[GENRE] iter cards=${cards.size} next=${pv(resp?.paging?.next)}")
+
+            if (cards.isEmpty()) {
+                finished = true
+                next = null
+            } else {
                 allCards.addAll(cards)
                 val n = resp?.paging?.next
-                if (n.isNullOrBlank() || n == next) { finished = true; next = null } else { next = n }
+                if (n.isNullOrBlank() || n == next) {
+                    finished = true
+                    next = null
+                } else {
+                    next = n
+                }
             }
         }
         return Pair(allCards.take(limit), next)
     }
+
+    private fun cardsToSearchItems(cards: List<CardItem>): List<SearchResponse> =
+        cards.mapNotNull { card ->
+            val sid = card.seriesId?.trim().orEmpty()
+            val title = card.title?.trim().orEmpty()
+            if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
+            newMovieSearchResponse(
+                name = title,
+                url = "$mainUrl/video/title/$sid",
+                type = TvType.TvSeries,
+            ) {
+                this.posterUrl = card.thumbPortraitComponent?.toUrl() ?: card.thumbComponent?.toUrl()
+            }
+        }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val headers = authorizedApiHeaders()
@@ -178,11 +322,22 @@ class AbemaVodProvider : MainAPI() {
 
         if (request.name.isNullOrBlank()) {
             if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
-            val genresResp = runCatching {
-                app.get("$apiBase/v1/video/genres", params = mapOf("subscriptionType" to "basic", "device" to "web", "genreStructured" to "true"), headers = headers, timeout = 20).parsedSafe<GenresResponse>()
-            }.getOrNull()
-            val genres = genresResp?.genres ?: emptyList()
+            Log.d(TAG, "[MAIN] page home name=null, page=$page")
 
+            val genresResp = runCatching {
+                app.get(
+                    "$apiBase/v1/video/genres",
+                    params = mapOf(
+                        "subscriptionType" to "basic",
+                        "device" to "web",
+                        "genreStructured" to "true",
+                    ),
+                    headers = headers,
+                    timeout = 20,
+                ).parsedSafe<GenresResponse>()
+            }.onFailure { Log.w(TAG, "[MAIN] gagal fetch genres: ${it.message}") }.getOrNull()
+
+            val genres = genresResp?.genres ?: emptyList()
             for (genre in genres) {
                 val gid = genre.id?.trim().orEmpty()
                 val gname = genre.name?.trim().orEmpty()
@@ -190,54 +345,64 @@ class AbemaVodProvider : MainAPI() {
 
                 genreIdMap[gname] = gid
                 val cacheKey = "$gid|$gname"
-                val (cards, nextCursor) = fetchGenreCards(gid, headers, limit = 20, startCursor = null)
+                val (cards, nextCursor) = fetchGenreCards(gid, headers, limit = 10, startCursor = null)
                 genreNextCursor[cacheKey] = nextCursor ?: ""
 
-                val searchItems = cards.mapNotNull { card ->
-                    val sid = card.seriesId?.trim().orEmpty()
-                    val title = card.title?.trim().orEmpty()
-                    if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
-                    newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
-                        this.posterUrl = card.thumbPortraitComponent?.toUrl() ?: card.thumbComponent?.toUrl()
-                    }
+                val searchItems = cardsToSearchItems(cards)
+                if (searchItems.isNotEmpty()) {
+                    sections.add(HomePageList(name = gname, list = searchItems, isHorizontalImages = false))
                 }
-                if (searchItems.isNotEmpty()) sections.add(HomePageList(name = gname, list = searchItems, isHorizontalImages = false))
             }
             return newHomePageResponse(list = sections, hasNext = false)
         }
 
         val genreName = request.name
-        val genreId = request.data ?: genreIdMap[genreName] ?: return newHomePageResponse(emptyList(), hasNext = false)
+        val genreId = request.data?.takeIf { it.isNotBlank() }
+            ?: genreIdMap[genreName]
+            ?: run {
+                Log.w(TAG, "[MAIN] genre '$genreName' tidak dikenal")
+                return newHomePageResponse(emptyList(), hasNext = false)
+            }
+        genreIdMap[genreName] = genreId
+
         val cacheKey = "$genreId|$genreName"
         val cursor = if (page == 1) null else genreNextCursor[cacheKey]?.takeIf { it.isNotEmpty() }
-        if (page > 1 && cursor == null) return newHomePageResponse(emptyList(), hasNext = false)
+        if (page > 1 && cursor == null) {
+            Log.d(TAG, "[MAIN] genre=$genreName page=$page cursor habis")
+            return newHomePageResponse(emptyList(), hasNext = false)
+        }
 
-        val (cards, nextCursor) = fetchGenreCards(genreId, headers, limit = 20, startCursor = cursor)
+        val (cards, nextCursor) = fetchGenreCards(genreId, headers, limit = 10, startCursor = cursor)
         genreNextCursor[cacheKey] = nextCursor ?: ""
 
-        val searchItems = cards.mapNotNull { card ->
-            val sid = card.seriesId?.trim().orEmpty()
-            val title = card.title?.trim().orEmpty()
-            if (sid.isEmpty() || title.isEmpty()) return@mapNotNull null
-            newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$sid", type = TvType.TvSeries) { 
-                this.posterUrl = card.thumbPortraitComponent?.toUrl() ?: card.thumbComponent?.toUrl()
-            }
-        }
+        val searchItems = cardsToSearchItems(cards)
         val hasNext = !nextCursor.isNullOrBlank() && searchItems.isNotEmpty()
-        if (searchItems.isNotEmpty()) sections.add(HomePageList(name = genreName, list = searchItems, isHorizontalImages = false))
+        if (searchItems.isNotEmpty()) {
+            sections.add(HomePageList(name = genreName, list = searchItems, isHorizontalImages = false))
+        }
         return newHomePageResponse(list = sections, hasNext = hasNext)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
+        Log.d(TAG, "[SEARCH] query='$q'")
         val headers = authorizedApiHeaders()
-        
-        val rawJson = runCatching {
-            app.get("$apiBase/v1/search/modules", params = mapOf("query" to q, "device" to "WEB", "itemLimit" to "20"), headers = headers, timeout = 20).text
-        }.getOrNull()
 
-        if (rawJson.isNullOrBlank()) return emptyList()
+        val rawJson = runCatching {
+            app.get(
+                "$apiBase/v1/search/modules",
+                params = mapOf("query" to q, "device" to "WEB", "itemLimit" to "20"),
+                headers = headers,
+                timeout = 20,
+            ).text
+        }.onFailure { Log.w(TAG, "[SEARCH] request gagal: ${it.message}") }.getOrNull()
+
+        if (rawJson.isNullOrBlank()) {
+            Log.w(TAG, "[SEARCH] response kosong")
+            return emptyList()
+        }
+        Log.d(TAG, "[SEARCH] response len=${rawJson.length}")
 
         val results = mutableListOf<SearchResponse>()
         try {
@@ -249,21 +414,35 @@ class AbemaVodProvider : MainAPI() {
                         val resultsNode = module.get("items")?.get("content")?.get("results")
                         if (resultsNode != null && resultsNode.isArray) {
                             for (result in resultsNode) {
-                                val contentData = result.get("contentData")
-                                if (contentData != null) {
-                                    if (contentData.has("videoSeries")) {
-                                        val vs = contentData.get("videoSeries")
-                                        val title = vs.get("title")?.asText() ?: "Unknown"
-                                        val seriesId = result.get("contentId")?.asText() ?: ""
-                                        val poster = parseThumbNode(vs.get("thumbnailPortrait"))
-                                        if (seriesId.isNotEmpty()) results.add(newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$seriesId", type = TvType.TvSeries) { this.posterUrl = poster })
-                                    } else if (contentData.has("videoSeason")) {
-                                        val vs = contentData.get("videoSeason")
-                                        val title = vs.get("title")?.asText() ?: "Unknown"
-                                        val seriesId = vs.get("seriesId")?.asText() ?: ""
-                                        val contentId = result.get("contentId")?.asText() ?: ""
-                                        val poster = parseThumbNode(vs.get("thumbnailPortrait"))
-                                        if (seriesId.isNotEmpty() && contentId.isNotEmpty()) results.add(newMovieSearchResponse(name = title, url = "$mainUrl/video/title/$seriesId/$contentId", type = TvType.TvSeries) { this.posterUrl = poster })
+                                val contentData = result.get("contentData") ?: continue
+                                if (contentData.has("videoSeries")) {
+                                    val vs = contentData.get("videoSeries")
+                                    val title = vs.get("title")?.asText() ?: "Unknown"
+                                    val seriesId = result.get("contentId")?.asText() ?: ""
+                                    val poster = parseThumbNode(vs.get("thumbnailPortrait"))
+                                    if (seriesId.isNotEmpty()) {
+                                        results.add(
+                                            newMovieSearchResponse(
+                                                name = title,
+                                                url = "$mainUrl/video/title/$seriesId",
+                                                type = TvType.TvSeries,
+                                            ) { this.posterUrl = poster }
+                                        )
+                                    }
+                                } else if (contentData.has("videoSeason")) {
+                                    val vs = contentData.get("videoSeason")
+                                    val title = vs.get("title")?.asText() ?: "Unknown"
+                                    val seriesId = vs.get("seriesId")?.asText() ?: ""
+                                    val contentId = result.get("contentId")?.asText() ?: ""
+                                    val poster = parseThumbNode(vs.get("thumbnailPortrait"))
+                                    if (seriesId.isNotEmpty() && contentId.isNotEmpty()) {
+                                        results.add(
+                                            newMovieSearchResponse(
+                                                name = title,
+                                                url = "$mainUrl/video/title/$seriesId/$contentId",
+                                                type = TvType.TvSeries,
+                                            ) { this.posterUrl = poster }
+                                        )
                                     }
                                 }
                             }
@@ -272,9 +451,11 @@ class AbemaVodProvider : MainAPI() {
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error search JSON: ${e.message}")
+            Log.e(TAG, "[SEARCH] Error JSON: ${e.message}", e)
         }
-        return results.distinctBy { it.url }
+        val distinct = results.distinctBy { it.url }
+        Log.d(TAG, "[SEARCH] total=${results.size}, distinct=${distinct.size}")
+        return distinct
     }
 
     private fun parseThumbNode(node: com.fasterxml.jackson.databind.JsonNode?): String? {
@@ -292,15 +473,23 @@ class AbemaVodProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         val seriesId = url.substringAfter("/video/title/").substringBefore("?").substringBefore("/").trim()
+        Log.d(TAG, "[LOAD] url='$url' seriesId='$seriesId'")
         val headers = authorizedApiHeaders()
 
         val seriesInfo = runCatching {
-            app.get("$apiBase/v1/contentlist/series/$seriesId", params = mapOf("includes" to "liveEvent.slot"), headers = headers, timeout = 20).parsedSafe<ContentListSeriesResponse>()
-        }.getOrNull()
+            app.get(
+                "$apiBase/v1/contentlist/series/$seriesId",
+                params = mapOf("includes" to "liveEvent.slot"),
+                headers = headers,
+                timeout = 20,
+            ).parsedSafe<ContentListSeriesResponse>()
+        }.onFailure { Log.w(TAG, "[LOAD] fetch series gagal: ${it.message}") }.getOrNull()
 
         val title = seriesInfo?.title?.takeIf { it.isNotBlank() } ?: seriesId
         val posterLandscape = seriesInfo?.thumbComponent?.toUrl() ?: seriesInfo?.thumbPortraitComponent?.toUrl()
-        
+
+        Log.d(TAG, "[LOAD] title='$title', seasons=${seriesInfo?.seasons?.size ?: 0}")
+
         val episodes = mutableListOf<Episode>()
         var epCounter = 1
 
@@ -311,15 +500,27 @@ class AbemaVodProvider : MainAPI() {
                 if (sid.isEmpty()) continue
                 val seasonSeq = season.sequence ?: 1
                 val groups = season.episodeGroups.orEmpty()
+                Log.d(TAG, "[LOAD] season id=$sid seq=$seasonSeq groups=${groups.size}")
 
                 if (groups.isNotEmpty()) {
                     for (grp in groups) {
                         val gid = grp.id?.trim().orEmpty()
                         if (gid.isEmpty()) continue
                         val grpResp = runCatching {
-                            app.get("$apiBase/v1/contentlist/episodeGroups/$gid/contents", params = mapOf("seasonId" to sid, "limit" to "50", "includes" to "liveEvent.slot", "offset" to "0"), headers = headers, timeout = 20).parsedSafe<EpisodeGroupContentsResponse>()
-                        }.getOrNull()
+                            app.get(
+                                "$apiBase/v1/contentlist/episodeGroups/$gid/contents",
+                                params = mapOf(
+                                    "seasonId" to sid,
+                                    "limit" to "150",
+                                    "includes" to "liveEvent.slot",
+                                    "offset" to "0",
+                                ),
+                                headers = headers,
+                                timeout = 20,
+                            ).parsedSafe<EpisodeGroupContentsResponse>()
+                        }.onFailure { Log.w(TAG, "[LOAD] group $gid gagal: ${it.message}") }.getOrNull()
 
+                        var added = 0
                         for (entry in grpResp?.episodeGroupContents.orEmpty()) {
                             if (!entry.isFreeVod()) continue
                             val epId = entry.id?.trim().orEmpty()
@@ -327,162 +528,369 @@ class AbemaVodProvider : MainAPI() {
                             val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
                             val groupPrefix = grp.name?.takeIf { it.isNotBlank() }
                             val finalTitle = if (groupPrefix != null) "$groupPrefix - $epTitle" else epTitle
-                            episodes.add(newEpisode("$mainUrl/video/episode/$epId") {
-                                this.name = finalTitle
-                                this.season = seasonSeq
-                                this.episode = epCounter
-                                this.description = entry.episode?.content
-                                this.posterUrl = entry.thumbComponent?.toUrl()
-                            })
+                            episodes.add(
+                                newEpisode("$mainUrl/video/episode/$epId") {
+                                    this.name = finalTitle
+                                    this.season = seasonSeq
+                                    this.episode = epCounter
+                                    this.description = entry.episode?.content
+                                    this.posterUrl = entry.thumbComponent?.toUrl()
+                                }
+                            )
                             epCounter++
+                            added++
                         }
+                        Log.d(TAG, "[LOAD]   group $gid name='${grp.name}' added=$added")
                     }
                 } else {
                     val progResp = runCatching {
-                        app.get("$apiBase/v1/video/series/$seriesId/programs", params = mapOf("seasonId" to sid, "limit" to "50", "order" to "seq", "offset" to "0"), headers = headers, timeout = 20).parsedSafe<SeriesProgramsResponse>()
-                    }.getOrNull()
+                        app.get(
+                            "$apiBase/v1/video/series/$seriesId/programs",
+                            params = mapOf(
+                                "seasonId" to sid,
+                                "limit" to "150",
+                                "order" to "seq",
+                                "offset" to "0",
+                            ),
+                            headers = headers,
+                            timeout = 20,
+                        ).parsedSafe<SeriesProgramsResponse>()
+                    }.onFailure { Log.w(TAG, "[LOAD] programs season $sid gagal: ${it.message}") }.getOrNull()
 
+                    var added = 0
                     for (entry in progResp?.programs.orEmpty()) {
                         if (!entry.isFreeVod()) continue
                         val epId = entry.id?.trim().orEmpty()
                         if (epId.isEmpty()) continue
                         val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
-                        episodes.add(newEpisode("$mainUrl/video/episode/$epId") {
-                            this.name = epTitle
-                            this.season = seasonSeq
-                            this.episode = epCounter
-                            this.description = entry.episode?.content
-                            this.posterUrl = entry.thumbComponent?.toUrl()
-                        })
+                        episodes.add(
+                            newEpisode("$mainUrl/video/episode/$epId") {
+                                this.name = epTitle
+                                this.season = seasonSeq
+                                this.episode = epCounter
+                                this.description = entry.episode?.content
+                                this.posterUrl = entry.thumbComponent?.toUrl()
+                            }
+                        )
                         epCounter++
+                        added++
                     }
+                    Log.d(TAG, "[LOAD]   programs season=$sid added=$added")
                 }
             }
         } else {
+            Log.d(TAG, "[LOAD] tidak ada seasons — pakai fallback programs")
             val progResp = runCatching {
-                app.get("$apiBase/v1/video/series/$seriesId/programs", params = mapOf("limit" to "50", "order" to "seq", "offset" to "0"), headers = headers, timeout = 20).parsedSafe<SeriesProgramsResponse>()
-            }.getOrNull()
+                app.get(
+                    "$apiBase/v1/video/series/$seriesId/programs",
+                    params = mapOf("limit" to "150", "order" to "seq", "offset" to "0"),
+                    headers = headers,
+                    timeout = 20,
+                ).parsedSafe<SeriesProgramsResponse>()
+            }.onFailure { Log.w(TAG, "[LOAD] fallback programs gagal: ${it.message}") }.getOrNull()
 
             for (entry in progResp?.programs.orEmpty()) {
                 if (!entry.isFreeVod()) continue
                 val epId = entry.id?.trim().orEmpty()
                 if (epId.isEmpty()) continue
                 val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
-                episodes.add(newEpisode("$mainUrl/video/episode/$epId") {
-                    this.name = epTitle
-                    this.season = 1
-                    this.episode = epCounter
-                    this.description = entry.episode?.content
-                    this.posterUrl = entry.thumbComponent?.toUrl()
-                })
+                episodes.add(
+                    newEpisode("$mainUrl/video/episode/$epId") {
+                        this.name = epTitle
+                        this.season = 1
+                        this.episode = epCounter
+                        this.description = entry.episode?.content
+                        this.posterUrl = entry.thumbComponent?.toUrl()
+                    }
+                )
                 epCounter++
             }
         }
 
-        return newTvSeriesLoadResponse(name = title, url = "$mainUrl/video/title/$seriesId", type = TvType.TvSeries, episodes = episodes) {
+        Log.d(TAG, "[LOAD] selesai — total episodes=${episodes.size}")
+
+        return newTvSeriesLoadResponse(
+            name = title,
+            url = "$mainUrl/video/title/$seriesId",
+            type = TvType.TvSeries,
+            episodes = episodes,
+        ) {
             this.plot = seriesInfo?.content
             this.posterUrl = posterLandscape
             this.showStatus = ShowStatus.Completed
         }
     }
 
-    // ====================================================================
-    // LOAD LINKS (DASH CLEARKEY DIPERBAIKI)
-    // ====================================================================
+    private fun buildClearKeyDataUri(kidB64Url: String, keyB64Url: String): String {
+        val jwkJson = """{"keys":[{"kty":"oct","k":"$keyB64Url","kid":"$kidB64Url"}],"type":"temporary"}"""
+        val encoded = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(jwkJson.toByteArray(StandardCharsets.UTF_8))
+        Log.d(TAG, "  [JWK] json=$jwkJson")
+        return "data:application/json;charset=UTF-8;base64,$encoded"
+    }
+
     override suspend fun loadLinks(
-        data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val episodeId = data.substringAfter("/video/episode/").substringBefore("?").substringBefore("/").trim()
-        if (episodeId.isEmpty()) return false
+        logHeader("LINKS", "episodeId='$episodeId' data='$data'")
+        if (episodeId.isEmpty()) {
+            Log.e(TAG, "[LINKS] episodeId kosong — abort")
+            return false
+        }
 
         val headers = authorizedApiHeaders()
+        logStep("LINKS", "Authorization header: ${maskSecret(headers["Authorization"])}")
 
-        // --- METODE 1: DASH CLEARKEY ---
+        // ============================================================
+        //  METODE 1: DASH CLEARKEY
+        // ============================================================
+        logHeader("DASH", "Mencoba DASH ClearKey")
         try {
+            // --- STEP 1: Fetch MPD ---
             val mpdUrl = "$vodCdnBase/program/$episodeId/manifest.mpd"
+            logStep("DASH", "STEP 1 fetch MPD: $mpdUrl")
             val mpdResp = app.get(mpdUrl, headers = headers).text
-            
-            val kidRegex = """default_KID="([^"]+)"""".toRegex()
-            val kidMatch = kidRegex.find(mpdResp)
-            
-            if (kidMatch != null) {
-                val kidHex = kidMatch.groupValues[1].replace("-", "")
-                if (kidHex.length == 32) {
-                    val kidB64 = AbemaAuthCrypto.b64UrlNoPad(AbemaAuthCrypto.hexToBytes(kidHex))
-                    
+            logStep("DASH", "MPD HTTP response len=${mpdResp.length}")
+            Log.v(TAG, "  [DASH] MPD preview=${pv(mpdResp, 200)}")
+
+            val kidMatch = """default_KID="([^"]+)"""".toRegex().find(mpdResp)
+            if (kidMatch == null) {
+                Log.w(TAG, "[DASH] default_KID tidak ditemukan di MPD — skip ke HLS")
+            } else {
+                val rawDefaultKid = kidMatch.groupValues[1].trim()
+                val kidStr = rawDefaultKid.replace("-", "")
+                logStep("DASH", "STEP 2 default_KID raw='$rawDefaultKid' cleaned='$kidStr' len=${kidStr.length}")
+
+                if (kidStr.length != 32) {
+                    Log.w(TAG, "[DASH] KID bukan 32 hex — skip ke HLS")
+                } else {
+                    val kidB64 = AbemaAuthCrypto.kidToBase64Url(rawDefaultKid)
+                    logStep("DASH", "STEP 3 kidB64(url-safe)='$kidB64'")
+
+                    // --- STEP 4: Get media token ---
+                    logStep("DASH", "STEP 4 request media token...")
                     val mediaToken = AbemaAuthCrypto.getMediaToken()
-                    val licenseUrl = "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=episode"
-                    val body = mapOf("kids" to listOf(kidB64), "type" to "temporary")
-                    
-                    val licJson = app.post(licenseUrl, json = body, headers = headers).text
-                    val rootNode = ObjectMapper().readTree(licJson)
+                    logStep("DASH", "STEP 4 mediaToken=${maskSecret(mediaToken)}")
+
+                    // --- STEP 5: Request license ---
+                    val licenseUrl =
+                        "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=program"
+                    logStep(
+                        "DASH",
+                        "STEP 5 license URL: ${licenseUrl.replace(mediaToken, "<TOKEN>")}",
+                    )
+                    val jsonPayload = ObjectMapper().writeValueAsString(
+                        mapOf("kids" to listOf(kidB64), "type" to "temporary")
+                    )
+                    logStep("DASH", "STEP 5 payload: $jsonPayload")
+
+                    val licenseHeaders = headers + mapOf(
+                        "Content-Type" to "application/json",
+                        "Accept" to "application/json",
+                    )
+
+                    val licResp = app.post(
+                        licenseUrl,
+                        headers = licenseHeaders,
+                        requestBody = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType()),
+                    )
+                    logStep("DASH", "STEP 5 HTTP=${licResp.code} bodyLen=${licResp.text.length}")
+                    Log.v(TAG, "  [DASH] license raw body=${pv(licResp.text, 300)}")
+
+                    val rootNode = ObjectMapper().readTree(licResp.text)
                     val keysNode = rootNode.get("keys")
-                    
-                    if (keysNode != null && keysNode.isArray && keysNode.size() > 0) {
+                    val keysCount = keysNode?.size() ?: 0
+                    logStep("DASH", "STEP 6 keys array size=$keysCount")
+
+                    if (keysNode == null || !keysNode.isArray || keysCount == 0) {
+                        Log.w(TAG, "[DASH] Tidak ada keys di response — skip ke HLS")
+                    } else {
                         val keyObj = keysNode.get(0)
-                        val kVal = keyObj.get("k").asText()
-                        val kidFromLic = keyObj.get("kid").asText()
-                        
-                        // DEKRIPSI KUNCI
-                        val rawKeyBytes = AbemaAuthCrypto.decryptDashKey(kVal, kidFromLic)
-                        Log.d(TAG, "[DASH] Decrypted hex=${AbemaAuthCrypto.bytesToHex(rawKeyBytes)} (len=${rawKeyBytes.size})")
-                        
-                        if (rawKeyBytes.size == 16) {
-                            val finalKeyB64 = AbemaAuthCrypto.b64UrlNoPad(rawKeyBytes)
-                            Log.i(TAG, "DASH ClearKey SUKSES: KID=$kidB64, KEY=$finalKeyB64")
-                            
-                            callback(newDrmExtractorLink(
-                                source = this.name,
-                                name = "${this.name} DASH",
-                                url = mpdUrl,
-                                type = ExtractorLinkType.DASH,
-                                uuid = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b")
-                            ) {
-                                this.kid = kidB64
-                                this.key = finalKeyB64
-                                this.headers = headers
-                                this.quality = Qualities.Unknown.value
-                            })
-                            return true
+                        val kVal = keyObj.get("k")?.asText().orEmpty()
+                        val serverKidRaw = keyObj.get("kid")?.asText().orEmpty()
+
+                        logStep("DASH", "STEP 6 kVal(len=${kVal.length}) dots=${kVal.count { it == '.' }}")
+                        Log.v(TAG, "  [DASH] kVal preview=${pv(kVal, 60)}")
+                        logStep("DASH", "STEP 6 serverKid='$serverKidRaw'")
+
+                        // FIX #3: fallback ke kidB64 (base64url)
+                        val rawRespKid = serverKidRaw.ifBlank { kidB64 }
+                        val kidB64Url = AbemaAuthCrypto.kidToBase64Url(rawRespKid)
+                        logStep("DASH", "STEP 7 rawRespKid='$rawRespKid' -> kidB64Url='$kidB64Url'")
+                        if (rawRespKid != serverKidRaw) {
+                            logStep("DASH", "STEP 7 (fallback dipakai karena server kid kosong)")
+                        }
+
+                        // --- STEP 8: Derive key ---
+                        val keyB64Url: String? = if (kVal.count { it == '.' } >= 2) {
+                            val parts = kVal.split(".")
+                            logStep("DASH", "STEP 8 (encrypted k) parts=${parts.size}")
+                            for ((i, p) in parts.withIndex()) {
+                                logStep(
+                                    "DASH",
+                                    "STEP 8   part[$i] len=${p.length} preview=${pv(p, 30)}",
+                                )
+                            }
+
+                            val kSlice = parts[0]
+                            val ySlice = parts[1]
+                            val hashIv = parts.last()
+                            logStep("DASH", "STEP 8 ySlice(lastChar)='${ySlice.lastOrNull()}' (version flag)")
+                            logStep("DASH", "STEP 8 hashIv(len=${hashIv.length})='$hashIv'")
+
+                            AbemaAuthCrypto.ensureUserToken()
+                            val memberId = AbemaAuthCrypto.getMemberId()
+                            logStep("DASH", "STEP 8 memberId=${maskSecret(memberId)}")
+
+                            if (memberId.isNullOrBlank()) {
+                                Log.w(TAG, "[DASH] memberId kosong — tidak bisa derive key")
+                                null
+                            } else {
+                                // ==================================================
+                                //  FIX #1 (KRITIS): pakai episodeId sebagai cid
+                                //  (bukan rawRespKid). Server memakai cid=episodeId
+                                //  dari URL license sebagai input HMAC di getYKey.
+                                //  Ini persis sama dengan HLS 2-arg decryptLicenseKey.
+                                // ==================================================
+                                logStep(
+                                    "DASH",
+                                    "STEP 9 getYKey(cid='$episodeId', uid=${maskSecret(memberId)}, ySlice=${pv(ySlice, 20)})",
+                                )
+                                val derivedY = AbemaAuthCrypto.getYKey(episodeId, memberId, ySlice)
+                                logStep("DASH", "STEP 9 derivedY=${hx(derivedY, 16)}")
+
+                                val kSliceRaw = AbemaAuthCrypto.decodeBase58(kSlice)
+                                logStep(
+                                    "DASH",
+                                    "STEP 10 decodeBase58(kSlice) -> ${hx(kSliceRaw, 16)} (${kSliceRaw.size} bytes)",
+                                )
+
+                                logStep(
+                                    "DASH",
+                                    "STEP 11 aesDecryptBytes(iv=$hashIv, key=${hx(derivedY, 16)}, ct=${hx(kSliceRaw, 16)})",
+                                )
+                                val rawDec = AbemaAuthCrypto.aesDecryptBytes(hashIv, derivedY, kSliceRaw)
+                                logStep(
+                                    "DASH",
+                                    "STEP 11 decrypted=${hx(rawDec, 32)} (${rawDec.size} bytes)",
+                                )
+
+                                val normalized = AbemaAuthCrypto.normalizeKeyToB64Url(rawDec)
+                                logStep("DASH", "STEP 12 normalizedKeyB64Url=${pv(normalized, 30)}")
+                                normalized
+                            }
+                        } else if (kVal.isNotBlank()) {
+                            logStep("DASH", "STEP 8 (plain k, tidak ada titik)")
+                            val normalized = AbemaAuthCrypto.normalizeToB64UrlString(kVal)
+                            logStep("DASH", "STEP 8 normalizedKeyB64Url=${pv(normalized, 30)}")
+                            normalized
                         } else {
-                            Log.e(TAG, "Gagal: Panjang kunci ${rawKeyBytes.size} byte, harusnya 16.")
+                            Log.w(TAG, "[DASH] kVal kosong")
+                            null
+                        }
+
+                        // --- STEP 13: Validasi & callback ---
+                        if (keyB64Url.isNullOrBlank()) {
+                            Log.w(TAG, "[DASH] Key null/blank — skip ke HLS")
+                        } else {
+                            logStep("DASH", "STEP 13 keyB64Url(len=${keyB64Url.length})='$keyB64Url'")
+                            val keyBytes = runCatching {
+                                Base64.getUrlDecoder().decode(
+                                    keyB64Url.padEnd(((keyB64Url.length + 3) / 4) * 4, '=')
+                                )
+                            }.getOrNull()
+
+                            logStep("DASH", "STEP 13 keyBytes decoded=${hx(keyBytes, 16)}")
+
+                            // FIX #2: hanya return true jika key 16 byte
+                            if (keyBytes != null && keyBytes.size == 16) {
+                                logStep(
+                                    "DASH",
+                                    "STEP 14 VALID — key 16 byte, emit DASH ClearKey link",
+                                )
+                                val jwkUri = buildClearKeyDataUri(kidB64Url, keyB64Url)
+                                Log.d(TAG, "  [DASH] JWK URI len=${jwkUri.length}")
+
+                                callback(
+                                    newDrmExtractorLink(
+                                        source = this.name,
+                                        name = "${this.name} DASH",
+                                        url = mpdUrl,
+                                        type = ExtractorLinkType.DASH,
+                                        uuid = clearKeyUuid,
+                                    ) {
+                                        this.licenseUrl = jwkUri
+                                    }
+                                )
+                                Log.i(TAG, "[DASH] ✅ SUCCESS — returning true")
+                                return true
+                            } else {
+                                Log.w(
+                                    TAG,
+                                    "[DASH] ❌ Key size=${keyBytes?.size ?: 0} (harusnya 16) — fallback ke HLS proxy",
+                                )
+                            }
                         }
                     }
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "DASH path failed: ${e.message}", e)
+            Log.e(TAG, "[DASH] ❌ Exception ${e.javaClass.simpleName}: ${e.message}", e)
         }
 
-        // --- METODE 2: HLS PROXY (FALLBACK) ---
-        Log.d(TAG, "Fallback ke HLS Proxy...")
+        // ============================================================
+        //  METODE 2: HLS PROXY (FALLBACK)
+        // ============================================================
+        logHeader("HLS", "Fallback ke HLS Proxy")
         ensureProxyStarted()
-        if (proxyPort == -1) return false
+        if (proxyPort == -1) {
+            Log.e(TAG, "[HLS] proxy gagal start — return false")
+            return false
+        }
 
         val originalPlaylistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
         val encodedUrl = URLEncoder.encode(originalPlaylistUrl, "UTF-8")
         val proxyUrl = "http://127.0.0.1:$proxyPort/playlist?url=$encodedUrl"
-        
-        callback(newExtractorLink(
-            source = this.name, name = "${this.name} HLS (Proxy)", url = proxyUrl, type = ExtractorLinkType.M3U8,
-        ) {
-            this.referer = "$mainUrl/"
-            this.headers = headers
-            this.quality = Qualities.Unknown.value
-        })
+
+        logStep("HLS", "playlist asli: $originalPlaylistUrl")
+        logStep("HLS", "proxy URL    : ${proxyUrl.replace(encodedUrl, "<ENC>")}")
+
+        callback(
+            newExtractorLink(
+                source = this.name,
+                name = "${this.name} HLS (Proxy)",
+                url = proxyUrl,
+                type = ExtractorLinkType.M3U8,
+            ) {
+                this.referer = "$mainUrl/"
+                this.headers = headers
+                this.quality = Qualities.Unknown.value
+            }
+        )
+        Log.i(TAG, "[HLS] ✅ SUCCESS — returning true (via proxy)")
         return true
     }
 
-    // --- PROXY HLS ---
+    // ============================================================
+    //  PROXY HLS
+    // ============================================================
     private fun ensureProxyStarted() {
         synchronized(this) {
-            if (proxyServer != null) return
+            if (proxyServer != null) {
+                Log.d(TAG, "[PROXY] sudah berjalan di port $proxyPort")
+                return
+            }
             try {
                 val server = ServerSocket()
                 server.reuseAddress = true
                 server.bind(InetSocketAddress("127.0.0.1", 0))
                 proxyPort = server.localPort
                 proxyServer = server
+                Log.i(TAG, "[PROXY] ✅ start listening di 127.0.0.1:$proxyPort")
 
                 thread {
                     while (proxyServer != null) {
@@ -493,46 +901,65 @@ class AbemaVodProvider : MainAPI() {
                                     client.soTimeout = 10000
                                     val input = client.getInputStream().bufferedReader()
                                     val requestLine = input.readLine() ?: return@execute
-                                    val method = requestLine.split(" ")[0]
-                                    val path = requestLine.split(" ")[1]
+                                    val parts = requestLine.split(" ")
+                                    val method = parts.getOrElse(0) { "?" }
+                                    val path = parts.getOrElse(1) { "/" }
                                     val output = BufferedOutputStream(client.getOutputStream())
 
                                     var line = input.readLine()
                                     while (line != null && line.isNotEmpty()) line = input.readLine()
 
+                                    Log.d(TAG, "[PROXY] -> $method ${pv(path, 120)}")
+
                                     when {
                                         path.startsWith("/playlist") -> {
                                             val urlParam = path.substringAfter("url=", "")
                                             val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
-                                            
+                                            Log.d(TAG, "[PROXY]   playlist target=${pv(targetUrl, 100)}")
+
                                             val conn = URL(targetUrl).openConnection() as HttpURLConnection
                                             conn.connectTimeout = 10000
                                             conn.readTimeout = 15000
                                             conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                            conn.setRequestProperty("Authorization", runBlocking { authorizedApiHeaders() }["Authorization"] ?: "")
-                                            
+                                            conn.setRequestProperty(
+                                                "Authorization",
+                                                runBlocking { authorizedApiHeaders() }["Authorization"] ?: "",
+                                            )
+
                                             val text = conn.inputStream.bufferedReader().use { it.readText() }
+                                            val httpCode = conn.responseCode
                                             conn.disconnect()
+                                            Log.d(TAG, "[PROXY]   playlist HTTP=$httpCode len=${text.length}")
 
                                             val rewritten = StringBuilder()
                                             var isNextVariant = false
-                                            
+                                            var keyCount = 0
+                                            var segCount = 0
+
                                             for (l in text.lines()) {
                                                 if (l.startsWith("#EXT-X-KEY")) {
                                                     val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
                                                     val ticket = ticketRegex.find(l)?.groupValues?.get(1)
                                                     if (ticket != null) {
+                                                        Log.d(TAG, "[PROXY]   decrypt ticket=${pv(ticket, 30)}")
                                                         val keyBytes = synchronized(keyDecryptLock) {
                                                             decryptedKeyCache.getOrPut(ticket) {
-                                                                // HLS fallback (masih butuh fungsi dekripsi HLS, untuk sementara lewati jika error)
-                                                                runBlocking { AbemaAuthCrypto.getMediaToken().toByteArray() } // Ganti dengan dekripsi yang benar jika HLS mau dipakai
+                                                                runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket) }
                                                             }
                                                         }
+                                                        Log.d(
+                                                            TAG,
+                                                            "[PROXY]   keyBytes=${hx(keyBytes, 16)} (cached=${decryptedKeyCache.containsKey(ticket)})",
+                                                        )
                                                         val sessionId = UUID.randomUUID().toString()
                                                         sessionEntries[sessionId] = SessionEntry(ticket, System.currentTimeMillis())
                                                         pruneExpiredSessions()
-                                                        
-                                                        val newLine = l.replace(ticketRegex, """URI="http://127.0.0.1:$proxyPort/key/$sessionId"""")
+                                                        keyCount++
+
+                                                        val newLine = l.replace(
+                                                            ticketRegex,
+                                                            """URI="http://127.0.0.1:$proxyPort/key/$sessionId"""",
+                                                        )
                                                         rewritten.append(newLine).append("\n")
                                                     } else {
                                                         rewritten.append(l).append("\n")
@@ -549,13 +976,18 @@ class AbemaVodProvider : MainAPI() {
                                                     val absoluteUrl = URL(URL(targetUrl), l.trim()).toString()
                                                     val encoded = URLEncoder.encode(absoluteUrl, "UTF-8")
                                                     rewritten.append("http://127.0.0.1:$proxyPort/segment?url=$encoded\n")
+                                                    segCount++
                                                 } else {
                                                     rewritten.append(l).append("\n")
                                                 }
                                             }
-                                            
+
+                                            Log.d(TAG, "[PROXY]   rewritten: keys=$keyCount segs=$segCount")
+
                                             val responseBytes = rewritten.toString().toByteArray()
-                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${responseBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+                                            output.write(
+                                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${responseBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray()
+                                            )
                                             if (method == "GET") output.write(responseBytes)
                                         }
                                         path.startsWith("/key/") -> {
@@ -564,26 +996,37 @@ class AbemaVodProvider : MainAPI() {
                                             if (entry != null) {
                                                 val keyBytes = synchronized(keyDecryptLock) {
                                                     decryptedKeyCache.getOrPut(entry.ticket) {
-                                                        runBlocking { AbemaAuthCrypto.getMediaToken().toByteArray() }
+                                                        runBlocking { AbemaAuthCrypto.decryptLicenseKey(entry.ticket) }
                                                     }
                                                 }
-                                                output.write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${keyBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+                                                Log.d(
+                                                    TAG,
+                                                    "[PROXY]   serve key[$id] len=${keyBytes.size} hex=${hx(keyBytes, 16)}",
+                                                )
+                                                output.write(
+                                                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${keyBytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray()
+                                                )
                                                 if (method == "GET") output.write(keyBytes)
                                             } else {
+                                                Log.w(TAG, "[PROXY]   key[$id] TIDAK DITEMUKAN")
                                                 output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
                                             }
                                         }
                                         path.startsWith("/segment") -> {
                                             val urlParam = path.substringAfter("url=", "")
                                             val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
-                                            
+
                                             val conn = URL(targetUrl).openConnection() as HttpURLConnection
                                             conn.connectTimeout = 10000
                                             conn.readTimeout = 15000
                                             conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                            conn.setRequestProperty("Authorization", runBlocking { authorizedApiHeaders() }["Authorization"] ?: "")
-                                            
+                                            conn.setRequestProperty(
+                                                "Authorization",
+                                                runBlocking { authorizedApiHeaders() }["Authorization"] ?: "",
+                                            )
+
                                             val code = conn.responseCode
+                                            Log.d(TAG, "[PROXY]   segment HTTP=$code url=${pv(targetUrl, 80)}")
                                             output.write("HTTP/1.1 $code ${conn.responseMessage}\r\n".toByteArray())
                                             conn.headerFields.forEach { (k, v) ->
                                                 if (k != null && k.lowercase() !in listOf("transfer-encoding", "connection", "content-length")) {
@@ -591,27 +1034,29 @@ class AbemaVodProvider : MainAPI() {
                                                 }
                                             }
                                             output.write("Access-Control-Allow-Origin: *\r\n\r\n".toByteArray())
-                                            
+
                                             if (method == "GET" && code == 200) {
                                                 conn.inputStream.use { it.copyTo(output) }
                                             }
                                             conn.disconnect()
                                         }
+                                        else -> Log.w(TAG, "[PROXY] path tidak dikenali: $path")
                                     }
                                     output.flush()
                                 } catch (e: Exception) {
-                                    Log.e(TAG, "Proxy error: ${e.message}")
+                                    Log.e(TAG, "[PROXY] error: ${e.message}", e)
                                 } finally {
-                                    client.close()
+                                    runCatching { client.close() }
                                 }
                             }
                         } catch (e: Exception) {
+                            Log.e(TAG, "[PROXY] accept loop break: ${e.message}")
                             break
                         }
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Gagal memulai proxy: ${e.message}")
+                Log.e(TAG, "[PROXY] gagal start: ${e.message}", e)
             }
         }
     }
@@ -619,9 +1064,14 @@ class AbemaVodProvider : MainAPI() {
     private fun pruneExpiredSessions() {
         val now = System.currentTimeMillis()
         val iterator = sessionEntries.entries.iterator()
+        var removed = 0
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (now - entry.value.createdAtMs > sessionTtlMs) iterator.remove()
+            if (now - entry.value.createdAtMs > sessionTtlMs) {
+                iterator.remove()
+                removed++
+            }
         }
+        if (removed > 0) Log.d(TAG, "[PROXY] prune $removed session kedaluwarsa")
     }
 }
