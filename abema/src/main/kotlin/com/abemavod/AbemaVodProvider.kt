@@ -20,10 +20,13 @@ import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
-import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.util.Base64
 import java.util.UUID
+import kotlin.concurrent.thread
 
 class AbemaVodProvider : MainAPI() {
     override var mainUrl = "https://abema.tv"
@@ -42,6 +45,7 @@ class AbemaVodProvider : MainAPI() {
         "Referer" to "https://abema.tv/",
     )
 
+    // --- Data Classes (sama seperti sebelumnya) ---
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class ThumbComponent(
         @JsonProperty("urlPrefix") val urlPrefix: String? = null,
@@ -141,6 +145,7 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList(),
     )
 
+    // --- Helper Functions (sama seperti sebelumnya) ---
     private suspend fun authorizedApiHeaders(): Map<String, String> {
         val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
         return if (!token.isNullOrBlank()) {
@@ -192,6 +197,7 @@ class AbemaVodProvider : MainAPI() {
         return allCards.take(limit)
     }
 
+    // --- Main Page (sama seperti sebelumnya) ---
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
 
@@ -215,7 +221,6 @@ class AbemaVodProvider : MainAPI() {
             return newHomePageResponse(emptyList(), hasNext = false)
         }
 
-        // Ambil 5 genre pertama
         for (genre in genresResp.genres.take(5)) {
             val gid = genre.id?.trim().orEmpty()
             val gname = genre.name?.trim().orEmpty()
@@ -251,6 +256,7 @@ class AbemaVodProvider : MainAPI() {
         return newHomePageResponse(list = sections, hasNext = false)
     }
 
+    // --- Search (sama seperti sebelumnya) ---
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
@@ -275,6 +281,7 @@ class AbemaVodProvider : MainAPI() {
         }.distinctBy { it.url }
     }
 
+    // --- Load (sama seperti sebelumnya) ---
     private fun ProgramEntry.isFreeVod(): Boolean {
         val termsList = if (video != null && video.terms.isNotEmpty()) video.terms else terms
         return termsList.any { it.onDemandType == 3 }
@@ -390,6 +397,7 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
+    // --- LOAD LINKS (DIPERBARUI DENGAN PROXY LOKAL) ---
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -399,14 +407,14 @@ class AbemaVodProvider : MainAPI() {
         val episodeId = data.substringAfter("/video/episode/").substringBefore("?").substringBefore("/").trim()
         if (episodeId.isEmpty()) return false
 
-        val playlistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
+        val originalPlaylistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
         val headers = authorizedApiHeaders()
 
         try {
+            // 1. Dapatkan kunci yang sudah didekripsi
             println("AbemaDebug: Mengambil playlist m3u8...")
-            val playlistText = app.get(playlistUrl, headers = headers).text
+            val playlistText = app.get(originalPlaylistUrl, headers = headers).text
 
-            // Cari URI="abematv-license://TIKET"
             val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
             val ticket = ticketRegex.find(playlistText)?.groupValues?.get(1)
 
@@ -415,7 +423,7 @@ class AbemaVodProvider : MainAPI() {
                 callback(newExtractorLink(
                     source = this.name,
                     name = "${this.name} HLS",
-                    url = playlistUrl,
+                    url = originalPlaylistUrl,
                     type = ExtractorLinkType.M3U8,
                 ) {
                     this.referer = "$mainUrl/"
@@ -427,30 +435,70 @@ class AbemaVodProvider : MainAPI() {
 
             println("AbemaDebug: Tiket ditemukan. Membongkar kunci video...")
             val decryptedKeyBytes = AbemaAuthCrypto.decryptLicenseKey(ticket)
-            val decryptedKeyB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(decryptedKeyBytes)
-            println("AbemaDebug: Kunci berhasil dibongkar: $decryptedKeyB64")
+            val decryptedKeyBase64 = Base64.getUrlEncoder().withoutPadding().encodeToString(decryptedKeyBytes)
+            println("AbemaDebug: Kunci berhasil dibongkar: $decryptedKeyBase64")
 
-            // UUID standar untuk ClearKey DRM
-            val clearKeyUuid = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b")
-            val dummyKid = "AAAAAAAAAAAAAAAAAAAAAA" // 16 byte nol dalam Base64Url
+            // 2. Jalankan server proxy lokal di thread terpisah
+            val serverSocket = ServerSocket()
+            serverSocket.bind(InetSocketAddress("127.0.0.1", 0)) // Gunakan port acak yang tersedia
+            val localPort = serverSocket.localPort
+            println("AbemaDebug: Server proxy lokal berjalan di port $localPort")
 
-            // Gunakan newDrmExtractorLink dengan parameter yang benar
-            callback(
-                newDrmExtractorLink(
-                    source = this.name,
-                    name = "${this.name} HLS",
-                    url = playlistUrl,
-                    type = ExtractorLinkType.M3U8,
-                    uuid = clearKeyUuid,
-                ) {
-                    this.kid = dummyKid
-                    this.key = decryptedKeyB64
-                    this.referer = "$mainUrl/"
-                    this.headers = headers
-                    this.quality = Qualities.Unknown.value
+            thread {
+                try {
+                    while (true) {
+                        val client = serverSocket.accept()
+                        thread {
+                            try {
+                                val input = client.getInputStream().bufferedReader()
+                                val requestLine = input.readLine()
+                                if (requestLine != null) {
+                                    val path = requestLine.split(" ")[1]
+                                    val output: OutputStream = client.getOutputStream()
+
+                                    if (path == "/playlist.m3u8") {
+                                        // Sajikan m3u8 yang dimodifikasi
+                                        val modifiedPlaylist = playlistText.replace(
+                                            """URI="abematv-license://$ticket"""",
+                                            "URI=\"http://127.0.0.1:$localPort/key\""
+                                        )
+                                        val response = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${modifiedPlaylist.toByteArray().size}\r\n\r\n$modifiedPlaylist"
+                                        output.write(response.toByteArray())
+                                    } else if (path == "/key") {
+                                        // Sajikan kunci yang sudah didekripsi
+                                        val response = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${decryptedKeyBytes.size}\r\n\r\n"
+                                        output.write(response.toByteArray())
+                                        output.write(decryptedKeyBytes)
+                                    } else {
+                                        output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
+                                    }
+                                    output.flush()
+                                }
+                            } catch (e: Exception) {
+                                // Abaikan error pada koneksi individual
+                            } finally {
+                                client.close()
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    // Server socket ditutup, keluar dari loop
                 }
-            )
-            println("AbemaDebug: Link ClearKey berhasil dikirim ke player.")
+            }
+
+            // 3. Kirim URL proxy ke player
+            val proxyPlaylistUrl = "http://127.0.0.1:$localPort/playlist.m3u8"
+            callback(newExtractorLink(
+                source = this.name,
+                name = "${this.name} HLS (Proxy)",
+                url = proxyPlaylistUrl,
+                type = ExtractorLinkType.M3U8,
+            ) {
+                this.referer = "$mainUrl/"
+                this.headers = headers
+                this.quality = Qualities.Unknown.value
+            })
+            println("AbemaDebug: Link proxy berhasil dikirim ke player: $proxyPlaylistUrl")
             return true
 
         } catch (e: Exception) {
@@ -460,7 +508,7 @@ class AbemaVodProvider : MainAPI() {
             callback(newExtractorLink(
                 source = this.name,
                 name = "${this.name} HLS (Fallback)",
-                url = playlistUrl,
+                url = originalPlaylistUrl,
                 type = ExtractorLinkType.M3U8,
             ) {
                 this.referer = "$mainUrl/"
