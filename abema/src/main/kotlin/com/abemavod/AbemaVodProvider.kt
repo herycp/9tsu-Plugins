@@ -718,7 +718,7 @@ class AbemaVodProvider : MainAPI() {
                         val rawRespKid = serverKidRaw.ifBlank { kidB64 }
                         val kidB64Url = AbemaAuthCrypto.kidToBase64Url(rawRespKid)
                         logStep("DASH", "STEP 7 rawRespKid='$rawRespKid' -> kidB64Url='$kidB64Url'")
-                        if (rawRespKid != serverKidRaw) {
+                        if (serverKidRaw.isBlank()) {
                             logStep("DASH", "STEP 7 (fallback dipakai karena server kid kosong)")
                         }
 
@@ -735,7 +735,8 @@ class AbemaVodProvider : MainAPI() {
                             val kSlice = parts[0]
                             val ySlice = parts[1]
                             val hashIv = parts.last()
-                            logStep("DASH", "STEP 8 ySlice(lastChar)='${ySlice.lastOrNull()}' (version flag)")
+                            val versionFlag = ySlice.lastOrNull()?.toString().orEmpty()
+                            logStep("DASH", "STEP 8 ySlice full='${pv(ySlice, 40)}' versionFlag='$versionFlag'")
                             logStep("DASH", "STEP 8 hashIv(len=${hashIv.length})='$hashIv'")
 
                             AbemaAuthCrypto.ensureUserToken(forceNew = AbemaAuthCrypto.getMemberId().isNullOrBlank())
@@ -746,32 +747,52 @@ class AbemaVodProvider : MainAPI() {
                                 Log.w(TAG, "[DASH] memberId kosong — tidak bisa derive key")
                                 null
                             } else {
-                                logStep(
-                                    "DASH",
-                                    "STEP 9 getYKey(cid='$episodeId', uid=${maskSecret(memberId)}, ySlice=${pv(ySlice, 20)})",
-                                )
-                                val derivedY = AbemaAuthCrypto.getYKey(episodeId, memberId, ySlice)
-                                logStep("DASH", "STEP 9 derivedY=${hx(derivedY, 16)}")
-
                                 val kSliceRaw = AbemaAuthCrypto.decodeBase58(kSlice)
                                 logStep(
                                     "DASH",
-                                    "STEP 10 decodeBase58(kSlice) -> ${hx(kSliceRaw, 16)} (${kSliceRaw.size} bytes)",
+                                    "STEP 10 decodeBase58(kSlice) -> ${hx(kSliceRaw, 32)} (${kSliceRaw.size} bytes)",
                                 )
 
-                                logStep(
-                                    "DASH",
-                                    "STEP 11 aesDecryptBytes(iv=$hashIv, key=${hx(derivedY, 16)}, ct=${hx(kSliceRaw, 16)})",
-                                )
-                                val rawDec = AbemaAuthCrypto.aesDecryptBytes(hashIv, derivedY, kSliceRaw)
-                                logStep(
-                                    "DASH",
-                                    "STEP 11 decrypted=${hx(rawDec, 32)} (${rawDec.size} bytes)",
+                                val idCandidates = linkedSetOf(
+                                    "episodeId:$episodeId" to episodeId,
+                                    "kidRaw:$rawDefaultKid" to rawDefaultKid,
+                                    "kidClean:$kidStr" to kidStr,
                                 )
 
-                                val normalized = AbemaAuthCrypto.normalizeKeyToB64Url(rawDec)
-                                logStep("DASH", "STEP 12 normalizedKeyB64Url=${pv(normalized, 30)}")
-                                normalized
+                                var resolved: String? = null
+                                for ((candLabel, candId) in idCandidates) {
+                                    if (candId.isBlank()) continue
+                                    logStep(
+                                        "DASH",
+                                        "STEP 9-12 mencoba cand=$candLabel (len=${candId.length})",
+                                    )
+                                    val derivedY = runCatching {
+                                        AbemaAuthCrypto.getYKey(candId, memberId, ySlice)
+                                    }.onFailure {
+                                        Log.w(TAG, "  [DASH] getYKey($candLabel) error: ${it.message}")
+                                    }.getOrNull() ?: continue
+
+                                    logStep("DASH", "STEP 9 [$candLabel] derivedY=${hx(derivedY, 16)}")
+
+                                    val rawDec = runCatching {
+                                        AbemaAuthCrypto.aesDecryptBytes(hashIv, derivedY, kSliceRaw)
+                                    }.onFailure {
+                                        Log.w(TAG, "  [DASH] aesDecryptBytes($candLabel) error: ${it.message}")
+                                    }.getOrNull() ?: continue
+
+                                    logStep(
+                                        "DASH",
+                                        "STEP 11 [$candLabel] decrypted=${hx(rawDec, 32)} (${rawDec.size} bytes)",
+                                    )
+
+                                    val normalized = AbemaAuthCrypto.normalizeKeyToB64Url(rawDec, candLabel)
+                                    logStep("DASH", "STEP 12 [$candLabel] normalized=${pv(normalized, 30)}")
+                                    if (!normalized.isNullOrBlank()) {
+                                        resolved = normalized
+                                        break
+                                    }
+                                }
+                                resolved
                             }
                         } else if (kVal.isNotBlank()) {
                             logStep("DASH", "STEP 8 (plain k, tidak ada titik)")
@@ -784,7 +805,7 @@ class AbemaVodProvider : MainAPI() {
                         }
 
                         if (keyB64Url.isNullOrBlank()) {
-                            Log.w(TAG, "[DASH] Key null/blank — skip ke HLS")
+                            Log.w(TAG, "[DASH] Key null/blank setelah semua kandidat — skip ke HLS")
                         } else {
                             logStep("DASH", "STEP 13 keyB64Url(len=${keyB64Url.length})='$keyB64Url'")
                             val keyBytes = runCatching {
@@ -906,15 +927,13 @@ class AbemaVodProvider : MainAPI() {
                                                 val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
                                                 Log.d(TAG, "[PROXY]   playlist target=${pv(targetUrl, 100)}")
 
+                                                val authHeader = runBlocking { authorizedApiHeaders() }["Authorization"].orEmpty()
                                                 val conn = URL(targetUrl).openConnection() as HttpURLConnection
                                                 val text = try {
                                                     conn.connectTimeout = 10000
                                                     conn.readTimeout = 15000
                                                     conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                                    conn.setRequestProperty(
-                                                        "Authorization",
-                                                        runBlocking { authorizedApiHeaders() }["Authorization"] ?: "",
-                                                    )
+                                                    conn.setRequestProperty("Authorization", authHeader)
                                                     val body = conn.inputStream.bufferedReader().use { it.readText() }
                                                     Log.d(TAG, "[PROXY]   playlist HTTP=${conn.responseCode} len=${body.length}")
                                                     body
@@ -1009,15 +1028,13 @@ class AbemaVodProvider : MainAPI() {
                                                 val urlParam = path.substringAfter("url=", "")
                                                 val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
 
+                                                val authHeader = runBlocking { authorizedApiHeaders() }["Authorization"].orEmpty()
                                                 val conn = URL(targetUrl).openConnection() as HttpURLConnection
                                                 try {
                                                     conn.connectTimeout = 10000
                                                     conn.readTimeout = 15000
                                                     conn.setRequestProperty("User-Agent", defaultHeaders["User-Agent"])
-                                                    conn.setRequestProperty(
-                                                        "Authorization",
-                                                        runBlocking { authorizedApiHeaders() }["Authorization"] ?: "",
-                                                    )
+                                                    conn.setRequestProperty("Authorization", authHeader)
 
                                                     val code = conn.responseCode
                                                     Log.d(TAG, "[PROXY]   segment HTTP=$code url=${pv(targetUrl, 80)}")

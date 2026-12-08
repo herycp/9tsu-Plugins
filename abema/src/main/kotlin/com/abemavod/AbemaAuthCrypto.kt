@@ -116,39 +116,88 @@ object AbemaAuthCrypto {
         }
     }
 
-    fun normalizeKeyToB64Url(rawDec: ByteArray): String? {
+    private fun unpadPkcs7Strict(data: ByteArray, blockSize: Int = 16): ByteArray? {
+        if (data.isEmpty() || data.size % blockSize != 0) {
+            Log.d(TAG, "[PAD] Skip unpad: size=${data.size} bukan kelipatan $blockSize")
+            return null
+        }
+        val padLen = data.last().toInt() and 0xFF
+        if (padLen !in 1..blockSize || padLen > data.size) {
+            Log.d(TAG, "[PAD] Invalid padLen=$padLen (0x${"%02x".format(padLen)}) untuk size=${data.size}")
+            return null
+        }
+        for (i in (data.size - padLen) until data.size) {
+            val b = data[i].toInt() and 0xFF
+            if (b != padLen) {
+                Log.d(TAG, "[PAD] Mismatch byte di index=$i: got=0x${"%02x".format(b)}, expected=0x${"%02x".format(padLen)}")
+                return null
+            }
+        }
+        Log.d(TAG, "[PAD] PKCS#7 valid: padLen=$padLen -> unpaddedSize=${data.size - padLen}")
+        return data.copyOfRange(0, data.size - padLen)
+    }
+
+    fun normalizeKeyToB64Url(rawDec: ByteArray, label: String = "default"): String? {
         if (rawDec.isEmpty()) {
-            Log.w(TAG, "[NORM] rawDec kosong")
+            Log.w(TAG, "[NORM][$label] rawDec kosong")
             return null
         }
 
-        val asText = String(rawDec, StandardCharsets.UTF_8).trim()
-        Log.d(TAG, "[NORM] rawDec=${rawDec.size}b asText='$asText' (len=${asText.length})")
+        val lastByteHex = "%02x".format(rawDec.last().toInt() and 0xFF)
+        val asPrintable = String(rawDec, StandardCharsets.UTF_8).replace(Regex("[^\\x20-\\x7E]"), ".")
+        Log.d(
+            TAG,
+            "[NORM][$label] start size=${rawDec.size}b lastByte=0x$lastByteHex hex=${bytesToHex(rawDec.take(32).toByteArray())} asciiPreview='$asPrintable'"
+        )
 
-        if (asText.isNotEmpty() && asText.all { it.code in 32..126 }) {
-            if (asText.length == 32 && asText.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
-                val hexBytes = runCatching { hexToBytes(asText) }.getOrNull()
-                if (hexBytes != null && hexBytes.size == 16) {
-                    return b64UrlNoPad(hexBytes)
-                }
+        val unpadded = unpadPkcs7Strict(rawDec, 16)
+        val candidates = buildList {
+            if (unpadded != null) add("unpadded" to unpadded)
+            add("raw" to rawDec)
+        }
+
+        for ((kind, candidate) in candidates) {
+            Log.d(TAG, "[NORM][$label] cek kandidat=$kind size=${candidate.size}b")
+            if (candidate.size == 16) {
+                val out = b64UrlNoPad(candidate)
+                Log.d(TAG, "[NORM][$label] MATCH 16b raw ($kind) -> b64Url='$out'")
+                return out
             }
 
-            val stdB64 = asText.replace('-', '+').replace('_', '/')
-            val padded = stdB64.padEnd(((stdB64.length + 3) / 4) * 4, '=')
-            val decodedTextBytes = runCatching { Base64.decode(padded, Base64.DEFAULT) }.getOrNull()
-            if (decodedTextBytes != null) {
-                Log.d(TAG, "[NORM] decodedTextBytes=${decodedTextBytes.size}b hex=${bytesToHex(decodedTextBytes)}")
-                if (decodedTextBytes.size == 16) {
-                    return b64UrlNoPad(decodedTextBytes)
+            val asText = String(candidate, StandardCharsets.UTF_8).trim()
+            if (asText.isNotEmpty() && asText.all { it.code in 32..126 }) {
+                Log.d(TAG, "[NORM][$label] kandidat=$kind asText='$asText' len=${asText.length}")
+                if (asText.length == 32 && asText.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+                    val hexBytes = runCatching { hexToBytes(asText) }.getOrNull()
+                    if (hexBytes != null && hexBytes.size == 16) {
+                        val out = b64UrlNoPad(hexBytes)
+                        Log.d(TAG, "[NORM][$label] MATCH 32-hex ($kind) -> b64Url='$out'")
+                        return out
+                    }
                 }
+
+                val stdB64 = asText.replace('-', '+').replace('_', '/')
+                val paddedLen = ((stdB64.length + 3) / 4) * 4
+                val decodedTextBytes = runCatching {
+                    Base64.decode(stdB64.padEnd(paddedLen, '='), Base64.DEFAULT)
+                }.getOrNull()
+                if (decodedTextBytes != null) {
+                    Log.d(
+                        TAG,
+                        "[NORM][$label] kandidat=$kind b64Decoded=${decodedTextBytes.size}b hex=${bytesToHex(decodedTextBytes)}"
+                    )
+                    if (decodedTextBytes.size == 16) {
+                        val out = b64UrlNoPad(decodedTextBytes)
+                        Log.d(TAG, "[NORM][$label] MATCH base64-16b ($kind) -> b64Url='$out'")
+                        return out
+                    }
+                }
+            } else {
+                Log.d(TAG, "[NORM][$label] kandidat=$kind bukan ASCII printable murni")
             }
         }
 
-        if (rawDec.size == 16) {
-            return b64UrlNoPad(rawDec)
-        }
-
-        Log.w(TAG, "[NORM] Gagal menormalkan key dari ${rawDec.size}b")
+        Log.w(TAG, "[NORM][$label] GAGAL menormalkan key dari ${rawDec.size}b")
         return null
     }
 
@@ -207,12 +256,14 @@ object AbemaAuthCrypto {
                 !existingDev.isNullOrBlank() &&
                 !existingMember.isNullOrBlank()
             ) {
+                Log.d(TAG, "[AUTH] reuse cached userToken (memberId=${existingMember.take(4)}…${existingMember.takeLast(4)})")
                 return existingToken
             }
         }
 
         val newDeviceId = UUID.randomUUID().toString()
         val aks = generateAks(newDeviceId)
+        Log.d(TAG, "[AUTH] requesting new userToken forceNew=$forceNew devId=${newDeviceId.take(8)}…")
 
         val jsonBody = "{\"deviceId\": \"$newDeviceId\", \"applicationKeySecret\": \"$aks\"}"
 
@@ -262,6 +313,7 @@ object AbemaAuthCrypto {
                 mediaToken = null
                 mediaTokenFetchedAtMs = 0L
             }
+            Log.d(TAG, "[AUTH] userToken OK, memberId=${memberId?.let { "${it.take(4)}…${it.takeLast(4)} (len=${it.length})" } ?: "null"}")
             return token
         } catch (e: Exception) {
             Log.e(TAG, "[FATAL ERROR] ${e.message}", e)
@@ -283,11 +335,13 @@ object AbemaAuthCrypto {
                 !cached.isNullOrBlank() &&
                 (nowMs - mediaTokenFetchedAtMs) < MEDIA_TOKEN_TTL_MS
             ) {
+                Log.d(TAG, "[MEDIA_TOKEN] reuse cached (ageMs=${nowMs - mediaTokenFetchedAtMs})")
                 return cached
             }
         }
 
         val uToken = ensureUserToken(forceNew = invalidate)
+        Log.d(TAG, "[MEDIA_TOKEN] fetching new mediaToken...")
         val resp = app.get(
             url = "$API_BASE/v1/media/token",
             params = mapOf(
@@ -314,6 +368,7 @@ object AbemaAuthCrypto {
             mediaToken = token
             mediaTokenFetchedAtMs = System.currentTimeMillis()
         }
+        Log.d(TAG, "[MEDIA_TOKEN] obtained len=${token.length}")
         return token
     }
 
@@ -999,13 +1054,18 @@ object AbemaAuthCrypto {
         val versionFlag = ySlice.last().toString()
         val mod = 256
 
+        Log.d(
+            TAG,
+            "[YKEY] start versionFlag='$versionFlag' kidLen=${kid.length} uidLen=${userId.length} ySliceLen=${ySlice.length} ySlicePrefix='${ySlice.take(10)}'"
+        )
+
         fun getConstStr(index: Int): String =
             String(rc4Crypt(RC4_SEED_KEY, SECRET_TABLES[index]), StandardCharsets.ISO_8859_1)
 
         fun getConstList(index: Int): ByteArray =
             rc4Crypt(RC4_SEED_KEY, SECRET_TABLES[index])
 
-        return when (versionFlag) {
+        val derived = when (versionFlag) {
             "5" -> {
                 val saltBase = getConstStr(4)
                 val seedC = getFData(mod, saltBase, kid + userId)
@@ -1017,6 +1077,10 @@ object AbemaAuthCrypto {
 
                 val payloadV = decodeBase58(ySlice.dropLast(1))
                 val decryptedV = rc4Crypt(keyW, payloadV)
+                Log.d(
+                    TAG,
+                    "[YKEY][v5] payloadV=${payloadV.size}b decV=${decryptedV.size}b keyL=${keyL.size}b keyW=${keyW.size}b"
+                )
                 returnIr(decryptedV, keyL)
             }
             "4" -> {
@@ -1026,6 +1090,7 @@ object AbemaAuthCrypto {
 
                 val payloadU = decodeBase58(ySlice)
                 val tempS = returnYr(seedO, payloadU)
+                Log.d(TAG, "[YKEY][v4] payloadU=${payloadU.size}b tempS=${tempS.size}b")
                 returnIr(tempS, seedI)
             }
             else -> {
@@ -1035,9 +1100,13 @@ object AbemaAuthCrypto {
 
                 val payloadU = decodeBase58(ySlice)
                 val tempS = returnIr(payloadU, seedI)
+                Log.d(TAG, "[YKEY][else] payloadU=${payloadU.size}b tempS=${tempS.size}b")
                 returnYr(seedO, tempS)
             }
         }
+
+        Log.d(TAG, "[YKEY] done derivedLen=${derived.size}b hex=${bytesToHex(derived.take(16).toByteArray())}")
+        return derived
     }
 
     private fun unpadPkcs7(data: ByteArray, blockSize: Int = 16): ByteArray {
@@ -1054,10 +1123,19 @@ object AbemaAuthCrypto {
         val iv = hexToBytes(ivHex)
         require(iv.size == 16) { "IV harus 16 byte, dapat ${iv.size}" }
         val key = keyList.copyOf(16)
+        Log.d(
+            TAG,
+            "[AES_CBC] iv=${bytesToHex(iv)} key16=${bytesToHex(key)} (origKeyLen=${keyList.size}) ctLen=${ciphertextRaw.size}b"
+        )
         val cipher = Cipher.getInstance("AES/CBC/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
         val decryptedRaw = cipher.doFinal(ciphertextRaw)
-        return unpadPkcs7(decryptedRaw, 16)
+        val unpadded = unpadPkcs7(decryptedRaw, 16)
+        Log.d(
+            TAG,
+            "[AES_CBC] decryptedRaw=${decryptedRaw.size}b hex=${bytesToHex(decryptedRaw)} -> afterUnpad=${unpadded.size}b"
+        )
+        return unpadded
     }
 
     fun aesDecrypt(ivHex: String, keyList: ByteArray, ciphertextRaw: ByteArray): String =
