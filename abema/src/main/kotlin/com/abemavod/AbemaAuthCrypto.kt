@@ -123,7 +123,7 @@ object AbemaAuthCrypto {
         }
         val padLen = data.last().toInt() and 0xFF
         if (padLen !in 1..blockSize || padLen > data.size) {
-            Log.d(TAG, "[PAD] Invalid padLen=$padLen (0x${"%02x".format(padLen)}) untuk size=${data.size}")
+            Log.d(TAG, "[PAD] Non-PKCS#7 padLen=$padLen (0x${"%02x".format(padLen)}) untuk size=${data.size} — tetap uji raw")
             return null
         }
         for (i in (data.size - padLen) until data.size) {
@@ -152,21 +152,18 @@ object AbemaAuthCrypto {
 
         val unpadded = unpadPkcs7Strict(rawDec, 16)
         val candidates = buildList {
-            if (unpadded != null) add("unpadded" to unpadded)
+            if (unpadded != null && unpadded.isNotEmpty()) add("unpadded" to unpadded)
             add("raw" to rawDec)
         }
 
         for ((kind, candidate) in candidates) {
             Log.d(TAG, "[NORM][$label] cek kandidat=$kind size=${candidate.size}b")
-            if (candidate.size == 16) {
-                val out = b64UrlNoPad(candidate)
-                Log.d(TAG, "[NORM][$label] MATCH 16b raw ($kind) -> b64Url='$out'")
-                return out
-            }
 
+            // Cek jika candidate adalah teks ASCII/UTF-8 (misalnya base64url atau 32-hex seperti di skrip Python)
             val asText = String(candidate, StandardCharsets.UTF_8).trim()
-            if (asText.isNotEmpty() && asText.all { it.code in 32..126 }) {
+            if (asText.isNotEmpty() && asText.all { it.code in 33..126 }) {
                 Log.d(TAG, "[NORM][$label] kandidat=$kind asText='$asText' len=${asText.length}")
+
                 if (asText.length == 32 && asText.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
                     val hexBytes = runCatching { hexToBytes(asText) }.getOrNull()
                     if (hexBytes != null && hexBytes.size == 16) {
@@ -192,8 +189,13 @@ object AbemaAuthCrypto {
                         return out
                     }
                 }
-            } else {
-                Log.d(TAG, "[NORM][$label] kandidat=$kind bukan ASCII printable murni")
+            }
+
+            // Cek byte mentah 16 byte langsung
+            if (candidate.size == 16) {
+                val out = b64UrlNoPad(candidate)
+                Log.d(TAG, "[NORM][$label] MATCH 16b raw ($kind) -> b64Url='$out'")
+                return out
             }
         }
 
@@ -1110,7 +1112,7 @@ object AbemaAuthCrypto {
     }
 
     private fun unpadPkcs7(data: ByteArray, blockSize: Int = 16): ByteArray {
-        if (data.isEmpty()) return data
+        if (data.isEmpty() || data.size % blockSize != 0) return data
         val padLen = data.last().toInt() and 0xFF
         if (padLen !in 1..blockSize || padLen > data.size) return data
         for (i in (data.size - padLen) until data.size) {

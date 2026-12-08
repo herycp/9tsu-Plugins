@@ -53,6 +53,7 @@ class AbemaVodProvider : MainAPI() {
 
     private val apiBase = "https://api.abema.io"
     private val vodCdnBase = "https://vod-abematv.akamaized.net"
+    private val dsVodCdnBase = "https://ds-vod-abematv.akamaized.net"
     private val clearKeyUuid = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b")
     private val TAG = "AbemaVodProvider"
 
@@ -630,6 +631,33 @@ class AbemaVodProvider : MainAPI() {
         return "data:application/json;charset=UTF-8;base64,$encoded"
     }
 
+    private suspend fun fetchMpdWithKid(
+        episodeId: String,
+        headers: Map<String, String>,
+    ): Pair<String, String?>? {
+        val candidates = listOf(
+            "$vodCdnBase/program/$episodeId/manifest.mpd",
+            "$dsVodCdnBase/program/$episodeId/manifest.mpd",
+        )
+        for (mpdUrl in candidates) {
+            logStep("DASH", "STEP 1 fetch MPD: $mpdUrl")
+            val mpdResp = runCatching { app.get(mpdUrl, headers = headers).text }.getOrNull()
+            if (mpdResp.isNullOrBlank()) {
+                Log.w(TAG, "  [DASH] MPD kosong dari $mpdUrl")
+                continue
+            }
+            logStep("DASH", "MPD HTTP response len=${mpdResp.length}")
+            Log.v(TAG, "  [DASH] MPD preview=${pv(mpdResp, 200)}")
+
+            val kidMatch = """default_KID="([^"]+)"""".toRegex().find(mpdResp)
+            if (kidMatch != null) {
+                return mpdUrl to kidMatch.groupValues[1].trim()
+            }
+            Log.w(TAG, "  [DASH] default_KID tidak ditemukan pada $mpdUrl")
+        }
+        return null
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -651,17 +679,13 @@ class AbemaVodProvider : MainAPI() {
         // ============================================================
         logHeader("DASH", "Mencoba DASH ClearKey")
         try {
-            val mpdUrl = "$vodCdnBase/program/$episodeId/manifest.mpd"
-            logStep("DASH", "STEP 1 fetch MPD: $mpdUrl")
-            val mpdResp = app.get(mpdUrl, headers = headers).text
-            logStep("DASH", "MPD HTTP response len=${mpdResp.length}")
-            Log.v(TAG, "  [DASH] MPD preview=${pv(mpdResp, 200)}")
+            val mpdResult = fetchMpdWithKid(episodeId, headers)
+            val mpdUrl = mpdResult?.first ?: "$vodCdnBase/program/$episodeId/manifest.mpd"
+            val rawDefaultKid = mpdResult?.second
 
-            val kidMatch = """default_KID="([^"]+)"""".toRegex().find(mpdResp)
-            if (kidMatch == null) {
+            if (rawDefaultKid.isNullOrBlank()) {
                 Log.w(TAG, "[DASH] default_KID tidak ditemukan di MPD — skip ke HLS")
             } else {
-                val rawDefaultKid = kidMatch.groupValues[1].trim()
                 val kidStr = rawDefaultKid.replace("-", "")
                 logStep("DASH", "STEP 2 default_KID raw='$rawDefaultKid' cleaned='$kidStr' len=${kidStr.length}")
 
@@ -754,9 +778,11 @@ class AbemaVodProvider : MainAPI() {
                                 )
 
                                 val idCandidates = linkedSetOf(
-                                    "episodeId:$episodeId" to episodeId,
-                                    "kidRaw:$rawDefaultKid" to rawDefaultKid,
+                                    "kidB64:$kidB64" to kidB64,
+                                    "kidB64Url:$kidB64Url" to kidB64Url,
+                                    "serverKidRaw:$serverKidRaw" to serverKidRaw,
                                     "kidClean:$kidStr" to kidStr,
+                                    "episodeId:$episodeId" to episodeId,
                                 )
 
                                 var resolved: String? = null
