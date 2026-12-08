@@ -849,14 +849,18 @@ class AbemaVodProvider : MainAPI() {
                                 )
 
                                 // =====================================================
-                                //  PERBAIKAN: Kirim kid & key via DrmExtractorLink
-                                //  (bukan lewat licenseUrl data-URI).
-                                //  CloudStream membangun LocalMediaDrmCallback dari
-                                //  field kid/key/kty ini untuk ExoPlayer.
+                                //  PERBAIKAN FINAL:
+                                //  - kid + key + kty  -> untuk LocalMediaDrmCallback
+                                //  - licenseUrl (JWK) -> menyediakan JWK ke ExoPlayer
+                                //  - keyRequestParameters (HashMap kosong) -> WAJIB,
+                                //    agar DrmMetadata tidak ditolak CS3ExoPlayer
+                                //    ("DRM Metadata class is not supported")
+                                //  - headers + referer -> agar MPD bisa diunduh
                                 // =====================================================
+                                val jwkUri = buildClearKeyDataUri(kidB64Url, keyB64Url)
                                 Log.d(
                                     TAG,
-                                    "  [DASH] emit kid=$kidB64Url key=${pv(keyB64Url, 20)} kty=oct"
+                                    "  [DASH] emit kid=$kidB64Url key=${pv(keyB64Url, 20)} kty=oct jwkUriLen=${jwkUri.length}"
                                 )
 
                                 callback(
@@ -870,6 +874,8 @@ class AbemaVodProvider : MainAPI() {
                                         this.kid = kidB64Url
                                         this.key = keyB64Url
                                         this.kty = "oct"
+                                        this.keyRequestParameters = hashMapOf()
+                                        this.licenseUrl = jwkUri
                                         this.headers = headers
                                         this.referer = "$mainUrl/"
                                         this.quality = Qualities.Unknown.value
