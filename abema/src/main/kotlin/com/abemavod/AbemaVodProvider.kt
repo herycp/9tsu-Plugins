@@ -847,8 +847,17 @@ class AbemaVodProvider : MainAPI() {
                                     "DASH",
                                     "STEP 14 VALID — key 16 byte, emit DASH ClearKey link",
                                 )
-                                val jwkUri = buildClearKeyDataUri(kidB64Url, keyB64Url)
-                                Log.d(TAG, "  [DASH] JWK URI len=${jwkUri.length}")
+
+                                // =====================================================
+                                //  PERBAIKAN: Kirim kid & key via DrmExtractorLink
+                                //  (bukan lewat licenseUrl data-URI).
+                                //  CloudStream membangun LocalMediaDrmCallback dari
+                                //  field kid/key/kty ini untuk ExoPlayer.
+                                // =====================================================
+                                Log.d(
+                                    TAG,
+                                    "  [DASH] emit kid=$kidB64Url key=${pv(keyB64Url, 20)} kty=oct"
+                                )
 
                                 callback(
                                     newDrmExtractorLink(
@@ -858,7 +867,12 @@ class AbemaVodProvider : MainAPI() {
                                         type = ExtractorLinkType.DASH,
                                         uuid = clearKeyUuid,
                                     ) {
-                                        this.licenseUrl = jwkUri
+                                        this.kid = kidB64Url
+                                        this.key = keyB64Url
+                                        this.kty = "oct"
+                                        this.headers = headers
+                                        this.referer = "$mainUrl/"
+                                        this.quality = Qualities.Unknown.value
                                     }
                                 )
                                 Log.i(TAG, "[DASH] ✅ SUCCESS — returning true")
