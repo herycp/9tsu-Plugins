@@ -110,6 +110,52 @@ class AbemaVodProvider : MainAPI() {
     private fun logStep(tag: String, msg: String) =
         Log.d(TAG, "  [$tag] $msg")
 
+    private fun inspectDrmLinkProperties(link: ExtractorLink) {
+        try {
+            val cls: Class<*> = link.javaClass
+            val ifaces = cls.interfaces.joinToString(",") { it.simpleName }
+            logStep("DRM_CHECK", "class=${cls.name} super=${cls.superclass?.simpleName} interfaces=[$ifaces]")
+
+            val getterNames = listOf(
+                "getLicenseUrl",
+                "getUuid",
+                "getKid",
+                "getKey",
+                "getKty",
+                "getKeyRequestParameters",
+            )
+            for (gName in getterNames) {
+                val method = runCatching { cls.getMethod(gName) }.getOrNull()
+                if (method != null) {
+                    val valObj = runCatching { method.invoke(link) }.getOrElse { "ERR:${it.message}" }
+                    logStep("DRM_CHECK", "method $gName() -> ${pv(valObj?.toString(), 120)}")
+                }
+            }
+
+            val allFields = buildList {
+                var cur: Class<*>? = cls
+                while (cur != null && cur != Any::class.java) {
+                    addAll(cur.declaredFields)
+                    cur = cur.superclass
+                }
+            }
+            for (field in allFields) {
+                val lower = field.name.lowercase()
+                if (lower.contains("lic") || lower.contains("uuid") || lower.contains("drm") ||
+                    lower.contains("kid") || lower.contains("key") || lower.contains("kty")
+                ) {
+                    val fVal = runCatching {
+                        field.isAccessible = true
+                        field.get(link)
+                    }.getOrElse { "ERR:${it.message}" }
+                    logStep("DRM_CHECK", "field ${field.declaringClass.simpleName}.${field.name} -> ${pv(fVal?.toString(), 120)}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "  [DRM_CHECK] gagal inspeksi properti link: ${e.message}", e)
+        }
+    }
+
     // ============================================================
 
     override val mainPage: List<MainPageData> = runBlocking {
@@ -847,40 +893,31 @@ class AbemaVodProvider : MainAPI() {
                                     "DASH",
                                     "STEP 14 VALID — key 16 byte, emit DASH ClearKey link",
                                 )
-
-                                // =====================================================
-                                //  PERBAIKAN FINAL:
-                                //  - kid + key + kty  -> untuk LocalMediaDrmCallback
-                                //  - licenseUrl (JWK) -> menyediakan JWK ke ExoPlayer
-                                //  - keyRequestParameters (HashMap kosong) -> WAJIB,
-                                //    agar DrmMetadata tidak ditolak CS3ExoPlayer
-                                //    ("DRM Metadata class is not supported")
-                                //  - headers + referer -> agar MPD bisa diunduh
-                                // =====================================================
                                 val jwkUri = buildClearKeyDataUri(kidB64Url, keyB64Url)
-                                Log.d(
-                                    TAG,
-                                    "  [DASH] emit kid=$kidB64Url key=${pv(keyB64Url, 20)} kty=oct jwkUriLen=${jwkUri.length}"
-                                )
+                                val drmLink = newDrmExtractorLink(
+                                    source = this.name,
+                                    name = "${this.name} DASH",
+                                    url = mpdUrl,
+                                    type = ExtractorLinkType.DASH,
+                                    uuid = clearKeyUuid,
+                                ) {
+                                    this.kid = kidB64Url
+                                    this.key = keyB64Url
+                                    this.kty = "oct"
+                                    this.keyRequestParameters = hashMapOf()
+                                    this.licenseUrl = jwkUri
+                                    this.headers = headers
+                                    this.referer = "$mainUrl/"
+                                    this.quality = Qualities.Unknown.value
+                                }
 
-                                callback(
-                                    newDrmExtractorLink(
-                                        source = this.name,
-                                        name = "${this.name} DASH",
-                                        url = mpdUrl,
-                                        type = ExtractorLinkType.DASH,
-                                        uuid = clearKeyUuid,
-                                    ) {
-                                        this.kid = kidB64Url
-                                        this.key = keyB64Url
-                                        this.kty = "oct"
-                                        this.keyRequestParameters = hashMapOf()
-                                        this.licenseUrl = jwkUri
-                                        this.headers = headers
-                                        this.referer = "$mainUrl/"
-                                        this.quality = Qualities.Unknown.value
-                                    }
+                                logStep(
+                                    "DASH",
+                                    "STEP 15 PRE-EMIT uuid=$clearKeyUuid licenseUrl=${pv(jwkUri, 90)}",
                                 )
+                                inspectDrmLinkProperties(drmLink)
+
+                                callback(drmLink)
                                 Log.i(TAG, "[DASH] ✅ SUCCESS — returning true")
                                 return true
                             } else {
