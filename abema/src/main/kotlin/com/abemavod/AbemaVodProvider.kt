@@ -36,7 +36,6 @@ import java.net.SocketException
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.Collections
 import java.util.UUID
@@ -54,7 +53,7 @@ class AbemaVodProvider : MainAPI() {
     private val apiBase = "https://api.abema.io"
     private val vodCdnBase = "https://vod-abematv.akamaized.net"
     private val dsVodCdnBase = "https://ds-vod-abematv.akamaized.net"
-    private val clearKeyUuid = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b")
+    private val clearKeyUuid = UUID.fromString("e2719d58-a985-b3c9-781a-b030af78d30e")
     private val TAG = "AbemaVodProvider"
 
     private val defaultHeaders = mapOf(
@@ -64,7 +63,7 @@ class AbemaVodProvider : MainAPI() {
         "Referer" to "https://abema.tv/",
     )
 
-    // --- PROXY HLS (FALLBACK) ---
+    // --- PROXY HLS ---
     private var proxyServer: ServerSocket? = null
     private var proxyPort: Int = -1
     private val executor = Executors.newFixedThreadPool(10)
@@ -669,14 +668,6 @@ class AbemaVodProvider : MainAPI() {
         }
     }
 
-    private fun buildClearKeyDataUri(kidB64Url: String, keyB64Url: String): String {
-        val jwkJson = """{"keys":[{"kty":"oct","k":"$keyB64Url","kid":"$kidB64Url"}],"type":"temporary"}"""
-        val encoded = Base64.getUrlEncoder().withoutPadding()
-            .encodeToString(jwkJson.toByteArray(StandardCharsets.UTF_8))
-        Log.d(TAG, "  [JWK] json=$jwkJson")
-        return "data:application/json;charset=UTF-8;base64,$encoded"
-    }
-
     private suspend fun fetchMpdWithKid(
         episodeId: String,
         headers: Map<String, String>,
@@ -719,24 +710,25 @@ class AbemaVodProvider : MainAPI() {
 
         val headers = authorizedApiHeaders()
         logStep("LINKS", "Authorization header: ${maskSecret(headers["Authorization"])}")
+        var emittedAny = false
 
         // ============================================================
-        //  METODE 1: DASH CLEARKEY
+        //  OPSI 1: DASH CLEARKEY (OPSI A: C.CLEARKEY_UUID + LocalMediaDrmCallback)
         // ============================================================
-        logHeader("DASH", "Mencoba DASH ClearKey")
+        logHeader("DASH", "Memproses DASH ClearKey (Opsi A)")
         try {
             val mpdResult = fetchMpdWithKid(episodeId, headers)
             val mpdUrl = mpdResult?.first ?: "$vodCdnBase/program/$episodeId/manifest.mpd"
             val rawDefaultKid = mpdResult?.second
 
             if (rawDefaultKid.isNullOrBlank()) {
-                Log.w(TAG, "[DASH] default_KID tidak ditemukan di MPD — skip ke HLS")
+                Log.w(TAG, "[DASH] default_KID tidak ditemukan di MPD — lanjut proses HLS")
             } else {
                 val kidStr = rawDefaultKid.replace("-", "")
                 logStep("DASH", "STEP 2 default_KID raw='$rawDefaultKid' cleaned='$kidStr' len=${kidStr.length}")
 
                 if (kidStr.length != 32) {
-                    Log.w(TAG, "[DASH] KID bukan 32 hex — skip ke HLS")
+                    Log.w(TAG, "[DASH] KID bukan 32 hex — lanjut proses HLS")
                 } else {
                     val kidB64 = AbemaAuthCrypto.kidToBase64Url(rawDefaultKid)
                     logStep("DASH", "STEP 3 kidB64(url-safe)='$kidB64'")
@@ -775,7 +767,7 @@ class AbemaVodProvider : MainAPI() {
                     logStep("DASH", "STEP 6 keys array size=$keysCount")
 
                     if (keysNode == null || !keysNode.isArray || keysCount == 0) {
-                        Log.w(TAG, "[DASH] Tidak ada keys di response — skip ke HLS")
+                        Log.w(TAG, "[DASH] Tidak ada keys di response — lanjut proses HLS")
                     } else {
                         val keyObj = keysNode.get(0)
                         val kVal = keyObj.get("k")?.asText().orEmpty()
@@ -877,7 +869,7 @@ class AbemaVodProvider : MainAPI() {
                         }
 
                         if (keyB64Url.isNullOrBlank()) {
-                            Log.w(TAG, "[DASH] Key null/blank setelah semua kandidat — skip ke HLS")
+                            Log.w(TAG, "[DASH] Key null/blank setelah semua kandidat — lanjut proses HLS")
                         } else {
                             logStep("DASH", "STEP 13 keyB64Url(len=${keyB64Url.length})='$keyB64Url'")
                             val keyBytes = runCatching {
@@ -891,9 +883,8 @@ class AbemaVodProvider : MainAPI() {
                             if (keyBytes != null && keyBytes.size == 16) {
                                 logStep(
                                     "DASH",
-                                    "STEP 14 VALID — key 16 byte, emit DASH ClearKey link",
+                                    "STEP 14 VALID — key 16 byte, emit DASH ClearKey link (Opsi A)",
                                 )
-                                val jwkUri = buildClearKeyDataUri(kidB64Url, keyB64Url)
                                 val drmLink = newDrmExtractorLink(
                                     source = this.name,
                                     name = "${this.name} DASH",
@@ -905,7 +896,6 @@ class AbemaVodProvider : MainAPI() {
                                     this.key = keyB64Url
                                     this.kty = "oct"
                                     this.keyRequestParameters = hashMapOf()
-                                    this.licenseUrl = jwkUri
                                     this.headers = headers
                                     this.referer = "$mainUrl/"
                                     this.quality = Qualities.Unknown.value
@@ -913,17 +903,17 @@ class AbemaVodProvider : MainAPI() {
 
                                 logStep(
                                     "DASH",
-                                    "STEP 15 PRE-EMIT uuid=$clearKeyUuid licenseUrl=${pv(jwkUri, 90)}",
+                                    "STEP 15 PRE-EMIT uuid=$clearKeyUuid kid=$kidB64Url key=${pv(keyB64Url, 20)}",
                                 )
                                 inspectDrmLinkProperties(drmLink)
 
                                 callback(drmLink)
-                                Log.i(TAG, "[DASH] ✅ SUCCESS — returning true")
-                                return true
+                                emittedAny = true
+                                Log.i(TAG, "[DASH] ✅ DASH option emitted")
                             } else {
                                 Log.w(
                                     TAG,
-                                    "[DASH] ❌ Key size=${keyBytes?.size ?: 0} (harusnya 16) — fallback ke HLS proxy",
+                                    "[DASH] ❌ Key size=${keyBytes?.size ?: 0} (harusnya 16) — lanjut proses HLS",
                                 )
                             }
                         }
@@ -935,36 +925,37 @@ class AbemaVodProvider : MainAPI() {
         }
 
         // ============================================================
-        //  METODE 2: HLS PROXY (FALLBACK)
+        //  OPSI 2: HLS PROXY (DIPROSES JUGA SEBAGAI OPTION PLAYBACK)
         // ============================================================
-        logHeader("HLS", "Fallback ke HLS Proxy")
+        logHeader("HLS", "Memproses HLS Proxy sebagai option playback")
         ensureProxyStarted()
-        if (proxyPort == -1) {
-            Log.e(TAG, "[HLS] proxy gagal start — return false")
-            return false
+        if (proxyPort != -1) {
+            val originalPlaylistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
+            val encodedUrl = URLEncoder.encode(originalPlaylistUrl, "UTF-8")
+            val proxyUrl = "http://127.0.0.1:$proxyPort/playlist?url=$encodedUrl"
+
+            logStep("HLS", "playlist asli: $originalPlaylistUrl")
+            logStep("HLS", "proxy URL    : ${proxyUrl.replace(encodedUrl, "<ENC>")}")
+
+            callback(
+                newExtractorLink(
+                    source = this.name,
+                    name = "${this.name} HLS (Proxy)",
+                    url = proxyUrl,
+                    type = ExtractorLinkType.M3U8,
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.headers = headers
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+            emittedAny = true
+            Log.i(TAG, "[HLS] ✅ HLS option emitted")
+        } else {
+            Log.e(TAG, "[HLS] proxy gagal start")
         }
 
-        val originalPlaylistUrl = "$vodCdnBase/program/$episodeId/playlist.m3u8"
-        val encodedUrl = URLEncoder.encode(originalPlaylistUrl, "UTF-8")
-        val proxyUrl = "http://127.0.0.1:$proxyPort/playlist?url=$encodedUrl"
-
-        logStep("HLS", "playlist asli: $originalPlaylistUrl")
-        logStep("HLS", "proxy URL    : ${proxyUrl.replace(encodedUrl, "<ENC>")}")
-
-        callback(
-            newExtractorLink(
-                source = this.name,
-                name = "${this.name} HLS (Proxy)",
-                url = proxyUrl,
-                type = ExtractorLinkType.M3U8,
-            ) {
-                this.referer = "$mainUrl/"
-                this.headers = headers
-                this.quality = Qualities.Unknown.value
-            }
-        )
-        Log.i(TAG, "[HLS] ✅ SUCCESS — returning true (via proxy)")
-        return true
+        return emittedAny
     }
 
     // ============================================================
