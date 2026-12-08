@@ -6,6 +6,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.app
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -31,6 +32,12 @@ object AbemaAuthCrypto {
         "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private val NON_PRINTABLE_REGEX = Regex("[^\\x20-\\x7E]")
+    private val HEX_32_REGEX = Regex("^[0-9a-fA-F]{32}$")
+    private val mapper = ObjectMapper()
+
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
     private val H_KEY_BYTES: ByteArray = hexToBytes(
         "3AF0298C219469522A313570E8583005A642E73EDD58E3EA2FB7339D3DF1597E"
@@ -47,6 +54,8 @@ object AbemaAuthCrypto {
     @Volatile private var memberId: String? = null
     @Volatile private var mediaToken: String? = null
     @Volatile private var mediaTokenFetchedAtMs: Long = 0L
+    private var inFlightUserToken: CompletableDeferred<String>? = null
+    private var inFlightMediaToken: CompletableDeferred<String>? = null
     private const val MEDIA_TOKEN_TTL_MS = 300_000L
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -71,7 +80,10 @@ object AbemaAuthCrypto {
         @JsonProperty("cid") val cid: String? = null,
     )
 
-    fun getMemberId(): String? = synchronized(lock) { memberId }
+    fun getMemberId(): String? = memberId
+
+    fun getCachedUserBearerHeader(): String? =
+        userToken?.takeIf { it.isNotBlank() }?.let { "bearer $it" }
 
     fun hexToBytes(hex: String): ByteArray {
         val clean = hex.trim()
@@ -86,23 +98,31 @@ object AbemaAuthCrypto {
         return out
     }
 
-    fun bytesToHex(bytes: ByteArray): String =
-        bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    fun bytesToHex(bytes: ByteArray): String {
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            sb.append(Character.forDigit((v ushr 4) and 0xF, 16))
+            sb.append(Character.forDigit(v and 0xF, 16))
+        }
+        return sb.toString()
+    }
 
     fun b64UrlNoPad(input: ByteArray): String =
         Base64.encodeToString(input, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 
     fun kidToBase64Url(kid: String): String {
-        val cleaned = kid.trim().replace("-", "")
-        if (cleaned.length == 32 && cleaned.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+        val trimmed = kid.trim()
+        val cleaned = trimmed.replace("-", "")
+        if (HEX_32_REGEX.matches(cleaned)) {
             return b64UrlNoPad(hexToBytes(cleaned))
         }
-        return normalizeToB64UrlString(kid.trim())
+        return normalizeToB64UrlString(trimmed)
     }
 
     fun normalizeToB64UrlString(rawVal: String): String {
         val s = rawVal.trim()
-        if (s.length == 32 && s.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+        if (HEX_32_REGEX.matches(s)) {
             return b64UrlNoPad(hexToBytes(s))
         }
         val stdBase64 = s.replace('-', '+').replace('_', '/')
@@ -117,23 +137,12 @@ object AbemaAuthCrypto {
     }
 
     private fun unpadPkcs7Strict(data: ByteArray, blockSize: Int = 16): ByteArray? {
-        if (data.isEmpty() || data.size % blockSize != 0) {
-            Log.d(TAG, "[PAD] Skip unpad: size=${data.size} bukan kelipatan $blockSize")
-            return null
-        }
+        if (data.isEmpty() || data.size % blockSize != 0) return null
         val padLen = data.last().toInt() and 0xFF
-        if (padLen !in 1..blockSize || padLen > data.size) {
-            Log.d(TAG, "[PAD] Non-PKCS#7 padLen=$padLen (0x${"%02x".format(padLen)}) untuk size=${data.size} — tetap uji raw")
-            return null
-        }
+        if (padLen !in 1..blockSize || padLen > data.size) return null
         for (i in (data.size - padLen) until data.size) {
-            val b = data[i].toInt() and 0xFF
-            if (b != padLen) {
-                Log.d(TAG, "[PAD] Mismatch byte di index=$i: got=0x${"%02x".format(b)}, expected=0x${"%02x".format(padLen)}")
-                return null
-            }
+            if ((data[i].toInt() and 0xFF) != padLen) return null
         }
-        Log.d(TAG, "[PAD] PKCS#7 valid: padLen=$padLen -> unpaddedSize=${data.size - padLen}")
         return data.copyOfRange(0, data.size - padLen)
     }
 
@@ -143,33 +152,18 @@ object AbemaAuthCrypto {
             return null
         }
 
-        val lastByteHex = "%02x".format(rawDec.last().toInt() and 0xFF)
-        val asPrintable = String(rawDec, StandardCharsets.UTF_8).replace(Regex("[^\\x20-\\x7E]"), ".")
-        Log.d(
-            TAG,
-            "[NORM][$label] start size=${rawDec.size}b lastByte=0x$lastByteHex hex=${bytesToHex(rawDec.take(32).toByteArray())} asciiPreview='$asPrintable'"
-        )
-
         val unpadded = unpadPkcs7Strict(rawDec, 16)
-        val candidates = buildList {
-            if (unpadded != null && unpadded.isNotEmpty()) add("unpadded" to unpadded)
-            add("raw" to rawDec)
-        }
+        val hasUnpadded = unpadded != null && unpadded.isNotEmpty()
+        val totalChecks = if (hasUnpadded) 2 else 1
 
-        for ((kind, candidate) in candidates) {
-            Log.d(TAG, "[NORM][$label] cek kandidat=$kind size=${candidate.size}b")
-
-            // Cek jika candidate adalah teks ASCII/UTF-8 (misalnya base64url atau 32-hex seperti di skrip Python)
+        for (idx in 0 until totalChecks) {
+            val candidate = if (idx == 0 && hasUnpadded) unpadded!! else rawDec
             val asText = String(candidate, StandardCharsets.UTF_8).trim()
             if (asText.isNotEmpty() && asText.all { it.code in 33..126 }) {
-                Log.d(TAG, "[NORM][$label] kandidat=$kind asText='$asText' len=${asText.length}")
-
-                if (asText.length == 32 && asText.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+                if (HEX_32_REGEX.matches(asText)) {
                     val hexBytes = runCatching { hexToBytes(asText) }.getOrNull()
                     if (hexBytes != null && hexBytes.size == 16) {
-                        val out = b64UrlNoPad(hexBytes)
-                        Log.d(TAG, "[NORM][$label] MATCH 32-hex ($kind) -> b64Url='$out'")
-                        return out
+                        return b64UrlNoPad(hexBytes)
                     }
                 }
 
@@ -178,28 +172,18 @@ object AbemaAuthCrypto {
                 val decodedTextBytes = runCatching {
                     Base64.decode(stdB64.padEnd(paddedLen, '='), Base64.DEFAULT)
                 }.getOrNull()
-                if (decodedTextBytes != null) {
-                    Log.d(
-                        TAG,
-                        "[NORM][$label] kandidat=$kind b64Decoded=${decodedTextBytes.size}b hex=${bytesToHex(decodedTextBytes)}"
-                    )
-                    if (decodedTextBytes.size == 16) {
-                        val out = b64UrlNoPad(decodedTextBytes)
-                        Log.d(TAG, "[NORM][$label] MATCH base64-16b ($kind) -> b64Url='$out'")
-                        return out
-                    }
+                if (decodedTextBytes != null && decodedTextBytes.size == 16) {
+                    return b64UrlNoPad(decodedTextBytes)
                 }
             }
 
-            // Cek byte mentah 16 byte langsung
             if (candidate.size == 16) {
-                val out = b64UrlNoPad(candidate)
-                Log.d(TAG, "[NORM][$label] MATCH 16b raw ($kind) -> b64Url='$out'")
-                return out
+                return b64UrlNoPad(candidate)
             }
         }
 
-        Log.w(TAG, "[NORM][$label] GAGAL menormalkan key dari ${rawDec.size}b")
+        val preview = NON_PRINTABLE_REGEX.replace(String(rawDec, StandardCharsets.UTF_8), ".")
+        Log.w(TAG, "[NORM][$label] GAGAL normalisasi key (${rawDec.size}b) preview='$preview'")
         return null
     }
 
@@ -248,42 +232,46 @@ object AbemaAuthCrypto {
     }
 
     suspend fun ensureUserToken(forceNew: Boolean = false): String {
-        synchronized(lock) {
+        val deferredToAwait: CompletableDeferred<String>? = synchronized(lock) {
             val existingToken = userToken
             val existingDev = deviceId
             val existingMember = memberId
-            if (
-                !forceNew &&
-                !existingToken.isNullOrBlank() &&
-                !existingDev.isNullOrBlank() &&
-                !existingMember.isNullOrBlank()
-            ) {
-                Log.d(TAG, "[AUTH] reuse cached userToken (memberId=${existingMember.take(4)}…${existingMember.takeLast(4)})")
-                return existingToken
+            if (!forceNew && !existingToken.isNullOrBlank() && !existingDev.isNullOrBlank() && !existingMember.isNullOrBlank()) {
+                return@synchronized null
             }
+            val currentInFlight = inFlightUserToken
+            if (!forceNew && currentInFlight != null && !currentInFlight.isCompleted) {
+                return@synchronized currentInFlight
+            }
+            val created = CompletableDeferred<String>()
+            inFlightUserToken = created
+            created
         }
 
-        val newDeviceId = UUID.randomUUID().toString()
-        val aks = generateAks(newDeviceId)
-        Log.d(TAG, "[AUTH] requesting new userToken forceNew=$forceNew devId=${newDeviceId.take(8)}…")
+        if (deferredToAwait != null && deferredToAwait.isCompleted) {
+            return deferredToAwait.await()
+        }
 
-        val jsonBody = "{\"deviceId\": \"$newDeviceId\", \"applicationKeySecret\": \"$aks\"}"
-
+        val ownerDeferred = deferredToAwait
         try {
+            val newDeviceId = UUID.randomUUID().toString()
+            val aks = generateAks(newDeviceId)
+            val jsonBody = """{"deviceId":"$newDeviceId","applicationKeySecret":"$aks"}"""
+
             val (responseCode, rawBody) = withContext(Dispatchers.IO) {
                 val url = URL("$API_BASE/v1/users")
                 val conn = url.openConnection() as HttpURLConnection
                 try {
                     conn.requestMethod = "POST"
                     conn.doOutput = true
-                    conn.connectTimeout = 20000
-                    conn.readTimeout = 20000
+                    conn.connectTimeout = 15000
+                    conn.readTimeout = 15000
 
                     conn.setRequestProperty("Content-Type", "application/json")
                     conn.setRequestProperty("Accept", "application/json")
                     conn.setRequestProperty("Origin", "https://abema.tv")
                     conn.setRequestProperty("Referer", "https://abema.tv/")
-                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    conn.setRequestProperty("User-Agent", USER_AGENT)
                     conn.setRequestProperty("Accept-Language", "ja,en-US;q=0.9,en;q=0.8")
 
                     val bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
@@ -293,7 +281,6 @@ object AbemaAuthCrypto {
                     val code = conn.responseCode
                     val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                     val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
-
                     Pair(code, body)
                 } finally {
                     conn.disconnect()
@@ -304,20 +291,29 @@ object AbemaAuthCrypto {
                 throw IllegalStateException("HTTP Error $responseCode: $rawBody")
             }
 
-            val parsed = ObjectMapper().readValue(rawBody, UserAuthResponse::class.java)
+            val parsed = mapper.readValue(rawBody, UserAuthResponse::class.java)
             val token = parsed.token?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Token kosong di response")
 
             synchronized(lock) {
                 deviceId = newDeviceId
                 userToken = token
-                memberId = parsed.profile?.userId
+                memberId = parsed.profile?.userId?.takeIf { it.isNotBlank() } ?: memberId
                 mediaToken = null
                 mediaTokenFetchedAtMs = 0L
+                if (inFlightUserToken === ownerDeferred) {
+                    inFlightUserToken = null
+                }
             }
-            Log.d(TAG, "[AUTH] userToken OK, memberId=${memberId?.let { "${it.take(4)}…${it.takeLast(4)} (len=${it.length})" } ?: "null"}")
+            ownerDeferred?.complete(token)
             return token
         } catch (e: Exception) {
+            synchronized(lock) {
+                if (inFlightUserToken === ownerDeferred) {
+                    inFlightUserToken = null
+                }
+            }
+            ownerDeferred?.completeExceptionally(e)
             Log.e(TAG, "[FATAL ERROR] ${e.message}", e)
             throw IllegalStateException("Gagal total mendapatkan user token", e)
         }
@@ -330,64 +326,72 @@ object AbemaAuthCrypto {
 
     suspend fun getMediaToken(invalidate: Boolean = false): String {
         val nowMs = System.currentTimeMillis()
-        synchronized(lock) {
+        val deferredToAwait: CompletableDeferred<String>? = synchronized(lock) {
             val cached = mediaToken
-            if (
-                !invalidate &&
-                !cached.isNullOrBlank() &&
-                (nowMs - mediaTokenFetchedAtMs) < MEDIA_TOKEN_TTL_MS
-            ) {
-                Log.d(TAG, "[MEDIA_TOKEN] reuse cached (ageMs=${nowMs - mediaTokenFetchedAtMs})")
-                return cached
+            if (!invalidate && !cached.isNullOrBlank() && (nowMs - mediaTokenFetchedAtMs) < MEDIA_TOKEN_TTL_MS) {
+                return@synchronized null
             }
+            val currentInFlight = inFlightMediaToken
+            if (!invalidate && currentInFlight != null && !currentInFlight.isCompleted) {
+                return@synchronized currentInFlight
+            }
+            val created = CompletableDeferred<String>()
+            inFlightMediaToken = created
+            created
         }
 
-        val uToken = ensureUserToken(forceNew = invalidate)
-        Log.d(TAG, "[MEDIA_TOKEN] fetching new mediaToken...")
-        val resp = app.get(
-            url = "$API_BASE/v1/media/token",
-            params = mapOf(
-                "osName" to "pc",
-                "osVersion" to "1.0.0",
-                "osLand" to "ja",
-                "osTimezone" to "Asia/Tokyo",
-                "appVersion" to "v25.1009.2",
-            ),
-            headers = mapOf(
-                "Authorization" to "bearer $uToken",
-                "Accept" to "application/json",
-                "Origin" to "https://abema.tv",
-                "Referer" to "https://abema.tv/",
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            ),
-            timeout = 20,
-        ).parsedSafe<MediaTokenResponse>()
-
-        val token = resp?.token?.takeIf { it.isNotBlank() }
-            ?: throw IllegalStateException("Failed to obtain Abema media token")
-
-        synchronized(lock) {
-            mediaToken = token
-            mediaTokenFetchedAtMs = System.currentTimeMillis()
+        if (deferredToAwait != null && deferredToAwait.isCompleted) {
+            return deferredToAwait.await()
         }
-        Log.d(TAG, "[MEDIA_TOKEN] obtained len=${token.length}")
-        return token
+
+        val ownerDeferred = deferredToAwait
+        try {
+            val uToken = ensureUserToken(forceNew = false)
+            val resp = app.get(
+                url = "$API_BASE/v1/media/token",
+                params = mapOf(
+                    "osName" to "pc",
+                    "osVersion" to "1.0.0",
+                    "osLand" to "ja",
+                    "osTimezone" to "Asia/Tokyo",
+                    "appVersion" to "v25.1009.2",
+                ),
+                headers = mapOf(
+                    "Authorization" to "bearer $uToken",
+                    "Accept" to "application/json",
+                    "Origin" to "https://abema.tv",
+                    "Referer" to "https://abema.tv/",
+                    "User-Agent" to USER_AGENT,
+                ),
+                timeout = 15,
+            ).parsedSafe<MediaTokenResponse>()
+
+            val token = resp?.token?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Failed to obtain Abema media token")
+
+            synchronized(lock) {
+                mediaToken = token
+                mediaTokenFetchedAtMs = System.currentTimeMillis()
+                if (inFlightMediaToken === ownerDeferred) {
+                    inFlightMediaToken = null
+                }
+            }
+            ownerDeferred?.complete(token)
+            return token
+        } catch (e: Exception) {
+            synchronized(lock) {
+                if (inFlightMediaToken === ownerDeferred) {
+                    inFlightMediaToken = null
+                }
+            }
+            ownerDeferred?.completeExceptionally(e)
+            throw e
+        }
     }
 
     suspend fun getMediaBearerHeader(invalidate: Boolean = false): String? {
         val token = runCatching { getMediaToken(invalidate = invalidate) }.getOrNull() ?: return null
         return "bearer $token"
-    }
-
-    private fun decodeBase58BigInt(input: String): BigInteger {
-        val base = BigInteger.valueOf(BASE58_ALPHABET.length.toLong())
-        var acc = BigInteger.ZERO
-        for (ch in input.trim()) {
-            val idx = BASE58_ALPHABET.indexOf(ch)
-            require(idx >= 0) { "Invalid Base58 character: $ch" }
-            acc = acc.multiply(base).add(BigInteger.valueOf(idx.toLong()))
-        }
-        return acc
     }
 
     fun decodeBase58(input: String): ByteArray {
@@ -409,6 +413,8 @@ object AbemaAuthCrypto {
         System.arraycopy(bytes, 0, finalBytes, leadingZeros, bytes.size)
         return finalBytes
     }
+
+    private fun decodeBase58BigInt(input: String): BigInteger = BigInteger(1, decodeBase58(input))
 
     private fun toFixed16BytesBigEndian(value: BigInteger): ByteArray {
         val raw = value.toByteArray()
@@ -441,13 +447,13 @@ object AbemaAuthCrypto {
                 "Accept" to "application/json",
                 "Origin" to "https://abema.tv",
                 "Referer" to "https://abema.tv/",
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "User-Agent" to USER_AGENT,
             ),
             json = mapOf(
                 "kv" to "a",
                 "lt" to ticket,
             ),
-            timeout = 20,
+            timeout = 15,
         ).parsedSafe<LicenseResponse>()
 
         val kEncoded = licResp?.k?.takeIf { it.isNotBlank() }
@@ -455,7 +461,7 @@ object AbemaAuthCrypto {
         val cid = licResp.cid?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("Missing license channel/content id 'cid'")
 
-        val currentDeviceId = synchronized(lock) { deviceId.orEmpty() }
+        val currentDeviceId = deviceId.orEmpty()
         val encVideoKey = toFixed16BytesBigEndian(decodeBase58BigInt(kEncoded))
         val encKey = hmacSha256(
             H_KEY_BYTES,
@@ -468,7 +474,7 @@ object AbemaAuthCrypto {
     suspend fun decryptLicenseKey(ticket: String, cid: String): ByteArray {
         val mediaToken = getMediaToken()
         val uToken = ensureUserToken()
-        val body = "{\"kv\":\"wd\",\"lt\":\"$ticket\"}"
+        val body = """{"kv":"wd","lt":"$ticket"}"""
 
         val response = app.post(
             url = "$LICENSE_URL?t=$mediaToken&cid=$cid",
@@ -477,21 +483,21 @@ object AbemaAuthCrypto {
                 "Origin" to "https://abema.tv",
                 "Referer" to "https://abema.tv/",
                 "Authorization" to "bearer $uToken",
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "User-Agent" to USER_AGENT,
             ),
             requestBody = body.toRequestBody(JSON_MEDIA),
-            timeout = 20,
+            timeout = 15,
         )
         if (response.code != 200) throw IllegalStateException("HTTP ${response.code}: ${response.text}")
 
-        val parsed = ObjectMapper().readValue(response.text, LicenseResponse::class.java)
+        val parsed = mapper.readValue(response.text, LicenseResponse::class.java)
         val k = parsed.k?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("Field k kosong")
         val kid = parsed.cid?.takeIf { it.isNotBlank() } ?: cid
 
         return if (k.count { it == '.' } >= 2) {
             val parts = k.split(".")
-            ensureUserToken(forceNew = getMemberId().isNullOrBlank())
-            val uid = getMemberId() ?: throw IllegalStateException("memberId kosong")
+            ensureUserToken(forceNew = false)
+            val uid = memberId ?: throw IllegalStateException("memberId kosong")
             val derivedY = getYKey(kid, uid, parts[1])
             aesDecryptBytes(parts[2], derivedY, decodeBase58(parts[0]))
         } else {
@@ -502,10 +508,10 @@ object AbemaAuthCrypto {
     }
 
     fun decodeKeyString(k: String): ByteArray = when {
-        k.length == 32 && k.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' } -> hexToBytes(k)
+        HEX_32_REGEX.matches(k) -> hexToBytes(k)
         else -> try {
             Base64.decode(k, Base64.URL_SAFE or Base64.NO_PADDING)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             hexToBytes(k)
         }
     }
@@ -555,7 +561,7 @@ object AbemaAuthCrypto {
         return cipher.doFinal(data.copyOfRange(0, blockLen))
     }
 
-    private val YR_ROUNDS = mapOf(16 to 10, 24 to 12, 32 to 14)
+    private val YR_ROUNDS = intArrayOf(-1, -1, -1, -1, 10, -1, 12, -1, 14) // keyWordCount: 4->10, 6->12, 8->14
 
     private val YR_CR = intArrayOf(
         1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 108, 216, 171, 77, 154, 47, 94, 188,
@@ -899,14 +905,14 @@ object AbemaAuthCrypto {
 
     private fun returnYr(keyList: ByteArray, data: ByteArray): ByteArray {
         require(data.size == 16) { "Block size must be 16 bytes, got ${data.size}" }
-        val numRounds = YR_ROUNDS[keyList.size]
-            ?: throw IllegalArgumentException("Invalid key length: ${keyList.size}")
+        val keyWordCount = keyList.size / 4
+        val numRounds = YR_ROUNDS.getOrElse(keyWordCount) { -1 }
+        require(numRounds > 0) { "Invalid key length: ${keyList.size}" }
 
         val encRoundKeys = Array(numRounds + 1) { LongArray(4) }
         val decRoundKeys = Array(numRounds + 1) { LongArray(4) }
 
         val totalWords = 4 * (numRounds + 1)
-        val keyWordCount = keyList.size / 4
         val words = bytesTo32BitWords(keyList)
 
         for (i in 0 until keyWordCount) {
@@ -978,28 +984,32 @@ object AbemaAuthCrypto {
 
         val maxRound = decRoundKeys.size - 1
         var state = bytesTo32BitWords(data)
-        val nextState = LongArray(4)
+        var nextState = LongArray(4)
 
         for (i in 0 until 4) {
             state[i] = (state[i] xor decRoundKeys[0][i]) and 0xFFFFFFFFL
         }
 
         for (r in 1 until maxRound) {
+            val rk = decRoundKeys[r]
             for (i in 0 until 4) {
                 nextState[i] = (
                     YR_DR[((state[i] ushr 24) and 255L).toInt()] xor
                         YR_LR[((state[(i + 3) % 4] ushr 16) and 255L).toInt()] xor
                         YR_WR[((state[(i + 2) % 4] ushr 8) and 255L).toInt()] xor
                         YR_VR[(state[(i + 1) % 4] and 255L).toInt()] xor
-                        decRoundKeys[r][i]
+                        rk[i]
                     ) and 0xFFFFFFFFL
             }
-            state = nextState.copyOf()
+            val tmp = state
+            state = nextState
+            nextState = tmp
         }
 
         val output = ByteArray(16)
+        val lastRk = decRoundKeys[maxRound]
         for (i in 0 until 4) {
-            val rk = decRoundKeys[maxRound][i]
+            val rk = lastRk[i]
             output[4 * i] = (YR_HR[((state[i] ushr 24) and 255L).toInt()] xor ((rk ushr 24) and 255L).toInt()).toByte()
             output[4 * i + 1] = (YR_HR[((state[(i + 3) % 4] ushr 16) and 255L).toInt()] xor ((rk ushr 16) and 255L).toInt()).toByte()
             output[4 * i + 2] = (YR_HR[((state[(i + 2) % 4] ushr 8) and 255L).toInt()] xor ((rk ushr 8) and 255L).toInt()).toByte()
@@ -1056,59 +1066,51 @@ object AbemaAuthCrypto {
         val versionFlag = ySlice.last().toString()
         val mod = 256
 
-        Log.d(
-            TAG,
-            "[YKEY] start versionFlag='$versionFlag' kidLen=${kid.length} uidLen=${userId.length} ySliceLen=${ySlice.length} ySlicePrefix='${ySlice.take(10)}'"
-        )
-
         fun getConstStr(index: Int): String =
             String(rc4Crypt(RC4_SEED_KEY, SECRET_TABLES[index]), StandardCharsets.ISO_8859_1)
 
         fun getConstList(index: Int): ByteArray =
             rc4Crypt(RC4_SEED_KEY, SECRET_TABLES[index])
 
-        val derived = when (versionFlag) {
+        return when (versionFlag) {
             "5" -> {
                 val saltBase = getConstStr(4)
                 val seedC = getFData(mod, saltBase, kid + userId)
-                val seedF = getFData(mod, String(seedC, StandardCharsets.ISO_8859_1), userId)
-                val seedD = getFData(mod, String(seedC, StandardCharsets.ISO_8859_1), kid)
+                val seedCString = String(seedC, StandardCharsets.ISO_8859_1)
+                val seedF = getFData(mod, seedCString, userId)
+                val seedD = getFData(mod, seedCString, kid)
 
-                val keyL = rc4Crypt(getConstList(5), seedF)
-                val keyW = rc4Crypt(getConstList(5), seedD)
+                val const5 = getConstList(5)
+                val keyL = rc4Crypt(const5, seedF)
+                val keyW = rc4Crypt(const5, seedD)
 
                 val payloadV = decodeBase58(ySlice.dropLast(1))
                 val decryptedV = rc4Crypt(keyW, payloadV)
-                Log.d(
-                    TAG,
-                    "[YKEY][v5] payloadV=${payloadV.size}b decV=${decryptedV.size}b keyL=${keyL.size}b keyW=${keyW.size}b"
-                )
                 returnIr(decryptedV, keyL)
             }
             "4" -> {
-                val seedT = getFData(mod, getConstStr(3), getConstStr(2) + kid)
-                val seedI = getFData(mod, String(seedT, StandardCharsets.ISO_8859_1), userId + kid)
-                val seedO = getFData(mod, String(seedT, StandardCharsets.ISO_8859_1), getConstStr(2) + userId)
+                val const2 = getConstStr(2)
+                val seedT = getFData(mod, getConstStr(3), const2 + kid)
+                val seedTString = String(seedT, StandardCharsets.ISO_8859_1)
+                val seedI = getFData(mod, seedTString, userId + kid)
+                val seedO = getFData(mod, seedTString, const2 + userId)
 
                 val payloadU = decodeBase58(ySlice)
                 val tempS = returnYr(seedO, payloadU)
-                Log.d(TAG, "[YKEY][v4] payloadU=${payloadU.size}b tempS=${tempS.size}b")
                 returnIr(tempS, seedI)
             }
             else -> {
-                val seedT = getFData(mod, getConstStr(1), kid + getConstStr(0))
-                val seedI = getFData(mod, String(seedT, StandardCharsets.ISO_8859_1), kid + userId)
-                val seedO = getFData(mod, String(seedT, StandardCharsets.ISO_8859_1), userId + getConstStr(0))
+                val const0 = getConstStr(0)
+                val seedT = getFData(mod, getConstStr(1), kid + const0)
+                val seedTString = String(seedT, StandardCharsets.ISO_8859_1)
+                val seedI = getFData(mod, seedTString, kid + userId)
+                val seedO = getFData(mod, seedTString, userId + const0)
 
                 val payloadU = decodeBase58(ySlice)
                 val tempS = returnIr(payloadU, seedI)
-                Log.d(TAG, "[YKEY][else] payloadU=${payloadU.size}b tempS=${tempS.size}b")
                 returnYr(seedO, tempS)
             }
         }
-
-        Log.d(TAG, "[YKEY] done derivedLen=${derived.size}b hex=${bytesToHex(derived.take(16).toByteArray())}")
-        return derived
     }
 
     private fun unpadPkcs7(data: ByteArray, blockSize: Int = 16): ByteArray {
@@ -1125,19 +1127,10 @@ object AbemaAuthCrypto {
         val iv = hexToBytes(ivHex)
         require(iv.size == 16) { "IV harus 16 byte, dapat ${iv.size}" }
         val key = keyList.copyOf(16)
-        Log.d(
-            TAG,
-            "[AES_CBC] iv=${bytesToHex(iv)} key16=${bytesToHex(key)} (origKeyLen=${keyList.size}) ctLen=${ciphertextRaw.size}b"
-        )
         val cipher = Cipher.getInstance("AES/CBC/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
         val decryptedRaw = cipher.doFinal(ciphertextRaw)
-        val unpadded = unpadPkcs7(decryptedRaw, 16)
-        Log.d(
-            TAG,
-            "[AES_CBC] decryptedRaw=${decryptedRaw.size}b hex=${bytesToHex(decryptedRaw)} -> afterUnpad=${unpadded.size}b"
-        )
-        return unpadded
+        return unpadPkcs7(decryptedRaw, 16)
     }
 
     fun aesDecrypt(ivHex: String, keyList: ByteArray, ciphertextRaw: ByteArray): String =
