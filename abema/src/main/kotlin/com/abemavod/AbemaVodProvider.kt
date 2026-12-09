@@ -25,10 +25,17 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedOutputStream
+import java.lang.reflect.Field
+import java.lang.reflect.Method
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -56,12 +63,25 @@ class AbemaVodProvider : MainAPI() {
     private val clearKeyUuid = UUID.fromString("e2719d58-a985-b3c9-781a-b030af78d30e")
     private val TAG = "AbemaVodProvider"
 
+    private val objectMapper = ObjectMapper()
+
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept" to "application/json",
         "Origin" to "https://abema.tv",
         "Referer" to "https://abema.tv/",
     )
+
+    // --- TOKEN CACHE ---
+    private data class CachedToken(val token: String, val cachedAtMs: Long)
+    private val tokenCacheLock = Any()
+    @Volatile
+    private var cachedUserToken: CachedToken? = null
+    private val tokenCacheTtlMs = 5 * 60 * 1000L
+
+    // --- REFLECTION CACHE ---
+    private data class DrmReflectionSpec(val getters: List<Method>, val fields: List<Field>)
+    private val drmReflectionCache = ConcurrentHashMap<Class<*>, DrmReflectionSpec>()
 
     // --- PROXY HLS ---
     private var proxyServer: ServerSocket? = null
@@ -73,7 +93,7 @@ class AbemaVodProvider : MainAPI() {
                 size > 128
         }
     )
-    private val keyDecryptLock = Any()
+    private val perTicketDecryptLocks = ConcurrentHashMap<String, Any>()
     private data class SessionEntry(val ticket: String, val createdAtMs: Long)
     private val sessionEntries = ConcurrentHashMap<String, SessionEntry>()
     private val sessionTtlMs = 30 * 60 * 1000L
@@ -109,12 +129,8 @@ class AbemaVodProvider : MainAPI() {
     private fun logStep(tag: String, msg: String) =
         Log.d(TAG, "  [$tag] $msg")
 
-    private fun inspectDrmLinkProperties(link: ExtractorLink) {
-        try {
-            val cls: Class<*> = link.javaClass
-            val ifaces = cls.interfaces.joinToString(",") { it.simpleName }
-            logStep("DRM_CHECK", "class=${cls.name} super=${cls.superclass?.simpleName} interfaces=[$ifaces]")
-
+    private fun getOrBuildDrmReflectionSpec(cls: Class<*>): DrmReflectionSpec =
+        drmReflectionCache.computeIfAbsent(cls) { targetCls ->
             val getterNames = listOf(
                 "getLicenseUrl",
                 "getUuid",
@@ -123,32 +139,39 @@ class AbemaVodProvider : MainAPI() {
                 "getKty",
                 "getKeyRequestParameters",
             )
-            for (gName in getterNames) {
-                val method = runCatching { cls.getMethod(gName) }.getOrNull()
-                if (method != null) {
-                    val valObj = runCatching { method.invoke(link) }.getOrElse { "ERR:${it.message}" }
-                    logStep("DRM_CHECK", "method $gName() -> ${pv(valObj?.toString(), 120)}")
-                }
+            val getters = getterNames.mapNotNull { gName ->
+                runCatching { targetCls.getMethod(gName) }.getOrNull()
             }
-
-            val allFields = buildList {
-                var cur: Class<*>? = cls
+            val fields = buildList {
+                var cur: Class<*>? = targetCls
                 while (cur != null && cur != Any::class.java) {
                     addAll(cur.declaredFields)
                     cur = cur.superclass
                 }
-            }
-            for (field in allFields) {
+            }.filter { field ->
                 val lower = field.name.lowercase()
-                if (lower.contains("lic") || lower.contains("uuid") || lower.contains("drm") ||
+                lower.contains("lic") || lower.contains("uuid") || lower.contains("drm") ||
                     lower.contains("kid") || lower.contains("key") || lower.contains("kty")
-                ) {
-                    val fVal = runCatching {
-                        field.isAccessible = true
-                        field.get(link)
-                    }.getOrElse { "ERR:${it.message}" }
-                    logStep("DRM_CHECK", "field ${field.declaringClass.simpleName}.${field.name} -> ${pv(fVal?.toString(), 120)}")
-                }
+            }.onEach { field ->
+                runCatching { field.isAccessible = true }
+            }
+            DrmReflectionSpec(getters = getters, fields = fields)
+        }
+
+    private fun inspectDrmLinkProperties(link: ExtractorLink) {
+        try {
+            val cls: Class<*> = link.javaClass
+            val ifaces = cls.interfaces.joinToString(",") { it.simpleName }
+            logStep("DRM_CHECK", "class=${cls.name} super=${cls.superclass?.simpleName} interfaces=[$ifaces]")
+
+            val spec = getOrBuildDrmReflectionSpec(cls)
+            for (method in spec.getters) {
+                val valObj = runCatching { method.invoke(link) }.getOrElse { "ERR:${it.message}" }
+                logStep("DRM_CHECK", "method ${method.name}() -> ${pv(valObj?.toString(), 120)}")
+            }
+            for (field in spec.fields) {
+                val fVal = runCatching { field.get(link) }.getOrElse { "ERR:${it.message}" }
+                logStep("DRM_CHECK", "field ${field.declaringClass.simpleName}.${field.name} -> ${pv(fVal?.toString(), 120)}")
             }
         } catch (e: Exception) {
             Log.w(TAG, "  [DRM_CHECK] gagal inspeksi properti link: ${e.message}", e)
@@ -160,7 +183,7 @@ class AbemaVodProvider : MainAPI() {
     override val mainPage: List<MainPageData> = runBlocking {
         try {
             Log.d(TAG, "[MAIN] Memuat mainPage...")
-            val token = AbemaAuthCrypto.ensureUserToken()
+            val token = getCachedOrFreshToken(forceRefresh = false)
             Log.d(TAG, "[MAIN] token=${maskSecret(token)}")
 
             val resp = app.get(
@@ -287,8 +310,31 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList(),
     )
 
-    private suspend fun authorizedApiHeaders(): Map<String, String> {
-        val token = runCatching { AbemaAuthCrypto.ensureUserToken() }.getOrNull()
+    private suspend fun getCachedOrFreshToken(forceRefresh: Boolean = false): String? {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val current = cachedUserToken
+            if (current != null && current.token.isNotBlank() && (now - current.cachedAtMs) < tokenCacheTtlMs) {
+                return current.token
+            }
+        }
+        val fresh = runCatching { AbemaAuthCrypto.ensureUserToken(forceNew = forceRefresh) }.getOrNull()
+        if (!fresh.isNullOrBlank()) {
+            synchronized(tokenCacheLock) {
+                cachedUserToken = CachedToken(token = fresh, cachedAtMs = System.currentTimeMillis())
+            }
+            return fresh
+        }
+        return cachedUserToken?.token?.takeIf { it.isNotBlank() }
+    }
+
+    private fun peekCachedAuthHeader(): String {
+        val token = cachedUserToken?.token.orEmpty()
+        return if (token.isNotBlank()) "bearer $token" else ""
+    }
+
+    private suspend fun authorizedApiHeaders(forceRefresh: Boolean = false): Map<String, String> {
+        val token = getCachedOrFreshToken(forceRefresh = forceRefresh)
         return if (!token.isNullOrBlank()) {
             defaultHeaders + ("Authorization" to "bearer $token")
         } else {
@@ -453,7 +499,7 @@ class AbemaVodProvider : MainAPI() {
 
         val results = mutableListOf<SearchResponse>()
         try {
-            val rootNode = ObjectMapper().readTree(rawJson)
+            val rootNode = objectMapper.readTree(rawJson)
             val modules = rootNode.get("modules")
             if (modules != null && modules.isArray) {
                 for (module in modules) {
@@ -611,6 +657,13 @@ class AbemaVodProvider : MainAPI() {
         return collected
     }
 
+    private data class FetchedBatch(
+        val seasonSeq: Int,
+        val groupName: String?,
+        val logTag: String,
+        val entries: List<ProgramEntry>,
+    )
+
     override suspend fun load(url: String): LoadResponse {
         val seriesId = url.substringAfter("/video/title/").substringBefore("?").substringBefore("/").trim()
         Log.d(TAG, "[LOAD] url='$url' seriesId='$seriesId'")
@@ -630,19 +683,81 @@ class AbemaVodProvider : MainAPI() {
 
         Log.d(TAG, "[LOAD] title='$title', seasons=${seriesInfo?.seasons?.size ?: 0}")
 
+        val fetchSemaphore = Semaphore(4)
+        val batches: List<FetchedBatch> = coroutineScope {
+            val seasons = seriesInfo?.seasons.orEmpty()
+            if (seasons.isNotEmpty()) {
+                val tasks = mutableListOf<kotlinx.coroutines.Deferred<FetchedBatch>>()
+                for (season in seasons) {
+                    val sid = season.id?.trim().orEmpty()
+                    if (sid.isEmpty()) continue
+                    val seasonSeq = season.sequence ?: 1
+                    val groups = season.episodeGroups.orEmpty()
+                    Log.d(TAG, "[LOAD] season id=$sid seq=$seasonSeq groups=${groups.size}")
+
+                    if (groups.isNotEmpty()) {
+                        for (grp in groups) {
+                            val gid = grp.id?.trim().orEmpty()
+                            if (gid.isEmpty()) continue
+                            tasks += async {
+                                fetchSemaphore.withPermit {
+                                    val entries = fetchAllGroupEntries(
+                                        groupId = gid,
+                                        seasonId = sid,
+                                        headers = headers,
+                                    )
+                                    FetchedBatch(
+                                        seasonSeq = seasonSeq,
+                                        groupName = grp.name,
+                                        logTag = "group $gid name='${grp.name}'",
+                                        entries = entries,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        tasks += async {
+                            fetchSemaphore.withPermit {
+                                val entries = fetchAllSeriesPrograms(
+                                    seriesId = seriesId,
+                                    seasonId = sid,
+                                    headers = headers,
+                                )
+                                FetchedBatch(
+                                    seasonSeq = seasonSeq,
+                                    groupName = null,
+                                    logTag = "programs season=$sid",
+                                    entries = entries,
+                                )
+                            }
+                        }
+                    }
+                }
+                tasks.awaitAll()
+            } else {
+                Log.d(TAG, "[LOAD] tidak ada seasons — pakai fallback programs")
+                val entries = fetchSemaphore.withPermit {
+                    fetchAllSeriesPrograms(seriesId = seriesId, seasonId = null, headers = headers)
+                }
+                listOf(
+                    FetchedBatch(
+                        seasonSeq = 1,
+                        groupName = null,
+                        logTag = "fallback programs",
+                        entries = entries,
+                    )
+                )
+            }
+        }
+
         val episodes = mutableListOf<Episode>()
         val seenEpisodeIds = HashSet<String>()
         var epCounter = 1
 
-        fun appendEntries(
-            entries: List<ProgramEntry>,
-            seasonNumber: Int,
-            groupName: String?,
-            logTag: String,
-        ) {
+        for (batch in batches) {
             var freeCount = 0
             var nonFreeCount = 0
-            for (entry in entries) {
+            for (entry in batch.entries) {
                 val epId = entry.id?.trim().orEmpty()
                 if (epId.isEmpty()) continue
                 if (!seenEpisodeIds.add(epId)) continue
@@ -651,13 +766,13 @@ class AbemaVodProvider : MainAPI() {
                 val finalTitle = buildEpisodeTitle(
                     rawTitle = entry.episode?.title,
                     epCounter = epCounter,
-                    groupName = groupName,
+                    groupName = batch.groupName,
                     isFree = isFree,
                 )
                 episodes.add(
                     newEpisode("$mainUrl/video/episode/$epId") {
                         this.name = finalTitle
-                        this.season = seasonNumber
+                        this.season = batch.seasonSeq
                         this.episode = epCounter
                         this.description = entry.episode?.content
                         this.posterUrl = entry.thumbComponent?.toUrl()
@@ -668,49 +783,7 @@ class AbemaVodProvider : MainAPI() {
             }
             Log.d(
                 TAG,
-                "[LOAD]   $logTag added=${freeCount + nonFreeCount} (free=$freeCount, nonfree=$nonFreeCount)",
-            )
-        }
-
-        val seasons = seriesInfo?.seasons.orEmpty()
-        if (seasons.isNotEmpty()) {
-            for (season in seasons) {
-                val sid = season.id?.trim().orEmpty()
-                if (sid.isEmpty()) continue
-                val seasonSeq = season.sequence ?: 1
-                val groups = season.episodeGroups.orEmpty()
-                Log.d(TAG, "[LOAD] season id=$sid seq=$seasonSeq groups=${groups.size}")
-
-                if (groups.isNotEmpty()) {
-                    for (grp in groups) {
-                        val gid = grp.id?.trim().orEmpty()
-                        if (gid.isEmpty()) continue
-                        val entries = fetchAllGroupEntries(groupId = gid, seasonId = sid, headers = headers)
-                        appendEntries(
-                            entries = entries,
-                            seasonNumber = seasonSeq,
-                            groupName = grp.name,
-                            logTag = "group $gid name='${grp.name}'",
-                        )
-                    }
-                } else {
-                    val entries = fetchAllSeriesPrograms(seriesId = seriesId, seasonId = sid, headers = headers)
-                    appendEntries(
-                        entries = entries,
-                        seasonNumber = seasonSeq,
-                        groupName = null,
-                        logTag = "programs season=$sid",
-                    )
-                }
-            }
-        } else {
-            Log.d(TAG, "[LOAD] tidak ada seasons — pakai fallback programs")
-            val entries = fetchAllSeriesPrograms(seriesId = seriesId, seasonId = null, headers = headers)
-            appendEntries(
-                entries = entries,
-                seasonNumber = 1,
-                groupName = null,
-                logTag = "fallback programs",
+                "[LOAD]   ${batch.logTag} added=${freeCount + nonFreeCount} (free=$freeCount, nonfree=$nonFreeCount)",
             )
         }
 
@@ -803,7 +876,7 @@ class AbemaVodProvider : MainAPI() {
                         "DASH",
                         "STEP 5 license URL: ${licenseUrl.replace(mediaToken, "<TOKEN>")}",
                     )
-                    val jsonPayload = ObjectMapper().writeValueAsString(
+                    val jsonPayload = objectMapper.writeValueAsString(
                         mapOf("kids" to listOf(kidB64), "type" to "temporary")
                     )
                     logStep("DASH", "STEP 5 payload: $jsonPayload")
@@ -821,7 +894,7 @@ class AbemaVodProvider : MainAPI() {
                     logStep("DASH", "STEP 5 HTTP=${licResp.code} bodyLen=${licResp.text.length}")
                     Log.v(TAG, "  [DASH] license raw body=${pv(licResp.text, 300)}")
 
-                    val rootNode = ObjectMapper().readTree(licResp.text)
+                    val rootNode = objectMapper.readTree(licResp.text)
                     val keysNode = rootNode.get("keys")
                     val keysCount = keysNode?.size() ?: 0
                     logStep("DASH", "STEP 6 keys array size=$keysCount")
@@ -861,8 +934,10 @@ class AbemaVodProvider : MainAPI() {
                             logStep("DASH", "STEP 8 ySlice full='${pv(ySlice, 40)}' versionFlag='$versionFlag'")
                             logStep("DASH", "STEP 8 hashIv(len=${hashIv.length})='$hashIv'")
 
-                            AbemaAuthCrypto.ensureUserToken(forceNew = AbemaAuthCrypto.getMemberId().isNullOrBlank())
-                            val memberId = AbemaAuthCrypto.getMemberId()
+                            val memberId = AbemaAuthCrypto.getMemberId().takeUnless { it.isNullOrBlank() } ?: run {
+                                getCachedOrFreshToken(forceRefresh = true)
+                                AbemaAuthCrypto.getMemberId()
+                            }
                             logStep("DASH", "STEP 8 memberId=${maskSecret(memberId)}")
 
                             if (memberId.isNullOrBlank()) {
@@ -1021,6 +1096,21 @@ class AbemaVodProvider : MainAPI() {
     // ============================================================
     //  PROXY HLS
     // ============================================================
+    private fun decryptKeyCached(ticket: String): ByteArray {
+        decryptedKeyCache[ticket]?.let { return it }
+        val lock = perTicketDecryptLocks.computeIfAbsent(ticket) { Any() }
+        return try {
+            synchronized(lock) {
+                decryptedKeyCache[ticket]?.let { return@synchronized it }
+                val decrypted = runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket) }
+                decryptedKeyCache[ticket] = decrypted
+                decrypted
+            }
+        } finally {
+            perTicketDecryptLocks.remove(ticket, lock)
+        }
+    }
+
     private fun ensureProxyStarted() {
         synchronized(this) {
             if (proxyServer != null) {
@@ -1061,7 +1151,9 @@ class AbemaVodProvider : MainAPI() {
                                                 val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
                                                 Log.d(TAG, "[PROXY]   playlist target=${pv(targetUrl, 100)}")
 
-                                                val authHeader = runBlocking { authorizedApiHeaders() }["Authorization"].orEmpty()
+                                                val authHeader = peekCachedAuthHeader().ifBlank {
+                                                    runBlocking { authorizedApiHeaders() }["Authorization"].orEmpty()
+                                                }
                                                 val conn = URL(targetUrl).openConnection() as HttpURLConnection
                                                 val text = try {
                                                     conn.connectTimeout = 10000
@@ -1085,15 +1177,12 @@ class AbemaVodProvider : MainAPI() {
                                                         val ticketRegex = """URI="abematv-license://([^"]+)"""".toRegex()
                                                         val ticket = ticketRegex.find(l)?.groupValues?.get(1)
                                                         if (ticket != null) {
+                                                            val wasCached = decryptedKeyCache.containsKey(ticket)
                                                             Log.d(TAG, "[PROXY]   decrypt ticket=${pv(ticket, 30)}")
-                                                            val keyBytes = synchronized(keyDecryptLock) {
-                                                                decryptedKeyCache.getOrPut(ticket) {
-                                                                    runBlocking { AbemaAuthCrypto.decryptLicenseKey(ticket) }
-                                                                }
-                                                            }
+                                                            val keyBytes = decryptKeyCached(ticket)
                                                             Log.d(
                                                                 TAG,
-                                                                "[PROXY]   keyBytes=${hx(keyBytes, 16)} (cached=${decryptedKeyCache.containsKey(ticket)})",
+                                                                "[PROXY]   keyBytes=${hx(keyBytes, 16)} (cached=$wasCached)",
                                                             )
                                                             val sessionId = UUID.randomUUID().toString()
                                                             sessionEntries[sessionId] = SessionEntry(ticket, System.currentTimeMillis())
@@ -1139,11 +1228,7 @@ class AbemaVodProvider : MainAPI() {
                                                 val id = path.removePrefix("/key/")
                                                 val entry = sessionEntries[id]
                                                 if (entry != null) {
-                                                    val keyBytes = synchronized(keyDecryptLock) {
-                                                        decryptedKeyCache.getOrPut(entry.ticket) {
-                                                            runBlocking { AbemaAuthCrypto.decryptLicenseKey(entry.ticket) }
-                                                        }
-                                                    }
+                                                    val keyBytes = decryptKeyCached(entry.ticket)
                                                     Log.d(
                                                         TAG,
                                                         "[PROXY]   serve key[$id] len=${keyBytes.size} hex=${hx(keyBytes, 16)}",
@@ -1162,7 +1247,9 @@ class AbemaVodProvider : MainAPI() {
                                                 val urlParam = path.substringAfter("url=", "")
                                                 val targetUrl = URLDecoder.decode(urlParam, "UTF-8")
 
-                                                val authHeader = runBlocking { authorizedApiHeaders() }["Authorization"].orEmpty()
+                                                val authHeader = peekCachedAuthHeader().ifBlank {
+                                                    runBlocking { authorizedApiHeaders() }["Authorization"].orEmpty()
+                                                }
                                                 val conn = URL(targetUrl).openConnection() as HttpURLConnection
                                                 try {
                                                     conn.connectTimeout = 10000
