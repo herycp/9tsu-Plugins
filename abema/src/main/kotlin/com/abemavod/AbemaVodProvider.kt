@@ -529,6 +529,88 @@ class AbemaVodProvider : MainAPI() {
         return if (isFree) withGroup else "[NONFREE] $withGroup"
     }
 
+    private suspend fun fetchAllGroupEntries(
+        groupId: String,
+        seasonId: String,
+        headers: Map<String, String>,
+    ): List<ProgramEntry> {
+        val pageSize = 150
+        val maxPages = 30
+        val collected = mutableListOf<ProgramEntry>()
+        var offset = 0
+        var pageCount = 0
+
+        while (pageCount < maxPages) {
+            pageCount++
+            val resp = runCatching {
+                app.get(
+                    "$apiBase/v1/contentlist/episodeGroups/$groupId/contents",
+                    params = mapOf(
+                        "seasonId" to seasonId,
+                        "limit" to pageSize.toString(),
+                        "includes" to "liveEvent.slot",
+                        "offset" to offset.toString(),
+                    ),
+                    headers = headers,
+                    timeout = 20,
+                ).parsedSafe<EpisodeGroupContentsResponse>()
+            }.onFailure {
+                Log.w(TAG, "[LOAD] group $groupId offset=$offset gagal: ${it.message}")
+            }.getOrNull()
+
+            val batch = resp?.episodeGroupContents.orEmpty()
+            if (batch.isEmpty()) break
+
+            collected.addAll(batch)
+            if (batch.size < pageSize) break
+            offset += batch.size
+        }
+        return collected
+    }
+
+    private suspend fun fetchAllSeriesPrograms(
+        seriesId: String,
+        seasonId: String?,
+        headers: Map<String, String>,
+    ): List<ProgramEntry> {
+        val pageSize = 150
+        val maxPages = 30
+        val collected = mutableListOf<ProgramEntry>()
+        var offset = 0
+        var pageCount = 0
+
+        while (pageCount < maxPages) {
+            pageCount++
+            val params = mutableMapOf(
+                "limit" to pageSize.toString(),
+                "order" to "seq",
+                "offset" to offset.toString(),
+            )
+            if (!seasonId.isNullOrBlank()) {
+                params["seasonId"] = seasonId
+            }
+
+            val resp = runCatching {
+                app.get(
+                    "$apiBase/v1/video/series/$seriesId/programs",
+                    params = params,
+                    headers = headers,
+                    timeout = 20,
+                ).parsedSafe<SeriesProgramsResponse>()
+            }.onFailure {
+                Log.w(TAG, "[LOAD] programs series=$seriesId season=$seasonId offset=$offset gagal: ${it.message}")
+            }.getOrNull()
+
+            val batch = resp?.programs.orEmpty()
+            if (batch.isEmpty()) break
+
+            collected.addAll(batch)
+            if (batch.size < pageSize) break
+            offset += batch.size
+        }
+        return collected
+    }
+
     override suspend fun load(url: String): LoadResponse {
         val seriesId = url.substringAfter("/video/title/").substringBefore("?").substringBefore("/").trim()
         Log.d(TAG, "[LOAD] url='$url' seriesId='$seriesId'")
@@ -549,7 +631,46 @@ class AbemaVodProvider : MainAPI() {
         Log.d(TAG, "[LOAD] title='$title', seasons=${seriesInfo?.seasons?.size ?: 0}")
 
         val episodes = mutableListOf<Episode>()
+        val seenEpisodeIds = HashSet<String>()
         var epCounter = 1
+
+        fun appendEntries(
+            entries: List<ProgramEntry>,
+            seasonNumber: Int,
+            groupName: String?,
+            logTag: String,
+        ) {
+            var freeCount = 0
+            var nonFreeCount = 0
+            for (entry in entries) {
+                val epId = entry.id?.trim().orEmpty()
+                if (epId.isEmpty()) continue
+                if (!seenEpisodeIds.add(epId)) continue
+
+                val isFree = entry.isFreeVod()
+                val finalTitle = buildEpisodeTitle(
+                    rawTitle = entry.episode?.title,
+                    epCounter = epCounter,
+                    groupName = groupName,
+                    isFree = isFree,
+                )
+                episodes.add(
+                    newEpisode("$mainUrl/video/episode/$epId") {
+                        this.name = finalTitle
+                        this.season = seasonNumber
+                        this.episode = epCounter
+                        this.description = entry.episode?.content
+                        this.posterUrl = entry.thumbComponent?.toUrl()
+                    }
+                )
+                epCounter++
+                if (isFree) freeCount++ else nonFreeCount++
+            }
+            Log.d(
+                TAG,
+                "[LOAD]   $logTag added=${freeCount + nonFreeCount} (free=$freeCount, nonfree=$nonFreeCount)",
+            )
+        }
 
         val seasons = seriesInfo?.seasons.orEmpty()
         if (seasons.isNotEmpty()) {
@@ -564,126 +685,33 @@ class AbemaVodProvider : MainAPI() {
                     for (grp in groups) {
                         val gid = grp.id?.trim().orEmpty()
                         if (gid.isEmpty()) continue
-                        val grpResp = runCatching {
-                            app.get(
-                                "$apiBase/v1/contentlist/episodeGroups/$gid/contents",
-                                params = mapOf(
-                                    "seasonId" to sid,
-                                    "limit" to "150",
-                                    "includes" to "liveEvent.slot",
-                                    "offset" to "0",
-                                ),
-                                headers = headers,
-                                timeout = 20,
-                            ).parsedSafe<EpisodeGroupContentsResponse>()
-                        }.onFailure { Log.w(TAG, "[LOAD] group $gid gagal: ${it.message}") }.getOrNull()
-
-                        var freeCount = 0
-                        var nonFreeCount = 0
-                        for (entry in grpResp?.episodeGroupContents.orEmpty()) {
-                            val epId = entry.id?.trim().orEmpty()
-                            if (epId.isEmpty()) continue
-                            val isFree = entry.isFreeVod()
-                            val finalTitle = buildEpisodeTitle(
-                                rawTitle = entry.episode?.title,
-                                epCounter = epCounter,
-                                groupName = grp.name,
-                                isFree = isFree,
-                            )
-                            episodes.add(
-                                newEpisode("$mainUrl/video/episode/$epId") {
-                                    this.name = finalTitle
-                                    this.season = seasonSeq
-                                    this.episode = epCounter
-                                    this.description = entry.episode?.content
-                                    this.posterUrl = entry.thumbComponent?.toUrl()
-                                }
-                            )
-                            epCounter++
-                            if (isFree) freeCount++ else nonFreeCount++
-                        }
-                        Log.d(
-                            TAG,
-                            "[LOAD]   group $gid name='${grp.name}' added=${freeCount + nonFreeCount} (free=$freeCount, nonfree=$nonFreeCount)",
+                        val entries = fetchAllGroupEntries(groupId = gid, seasonId = sid, headers = headers)
+                        appendEntries(
+                            entries = entries,
+                            seasonNumber = seasonSeq,
+                            groupName = grp.name,
+                            logTag = "group $gid name='${grp.name}'",
                         )
                     }
                 } else {
-                    val progResp = runCatching {
-                        app.get(
-                            "$apiBase/v1/video/series/$seriesId/programs",
-                            params = mapOf(
-                                "seasonId" to sid,
-                                "limit" to "150",
-                                "order" to "seq",
-                                "offset" to "0",
-                            ),
-                            headers = headers,
-                            timeout = 20,
-                        ).parsedSafe<SeriesProgramsResponse>()
-                    }.onFailure { Log.w(TAG, "[LOAD] programs season $sid gagal: ${it.message}") }.getOrNull()
-
-                    var freeCount = 0
-                    var nonFreeCount = 0
-                    for (entry in progResp?.programs.orEmpty()) {
-                        val epId = entry.id?.trim().orEmpty()
-                        if (epId.isEmpty()) continue
-                        val isFree = entry.isFreeVod()
-                        val finalTitle = buildEpisodeTitle(
-                            rawTitle = entry.episode?.title,
-                            epCounter = epCounter,
-                            groupName = null,
-                            isFree = isFree,
-                        )
-                        episodes.add(
-                            newEpisode("$mainUrl/video/episode/$epId") {
-                                this.name = finalTitle
-                                this.season = seasonSeq
-                                this.episode = epCounter
-                                this.description = entry.episode?.content
-                                this.posterUrl = entry.thumbComponent?.toUrl()
-                            }
-                        )
-                        epCounter++
-                        if (isFree) freeCount++ else nonFreeCount++
-                    }
-                    Log.d(
-                        TAG,
-                        "[LOAD]   programs season=$sid added=${freeCount + nonFreeCount} (free=$freeCount, nonfree=$nonFreeCount)",
+                    val entries = fetchAllSeriesPrograms(seriesId = seriesId, seasonId = sid, headers = headers)
+                    appendEntries(
+                        entries = entries,
+                        seasonNumber = seasonSeq,
+                        groupName = null,
+                        logTag = "programs season=$sid",
                     )
                 }
             }
         } else {
             Log.d(TAG, "[LOAD] tidak ada seasons — pakai fallback programs")
-            val progResp = runCatching {
-                app.get(
-                    "$apiBase/v1/video/series/$seriesId/programs",
-                    params = mapOf("limit" to "150", "order" to "seq", "offset" to "0"),
-                    headers = headers,
-                    timeout = 20,
-                ).parsedSafe<SeriesProgramsResponse>()
-            }.onFailure { Log.w(TAG, "[LOAD] fallback programs gagal: ${it.message}") }.getOrNull()
-
-            for (entry in progResp?.programs.orEmpty()) {
-                val epId = entry.id?.trim().orEmpty()
-                if (epId.isEmpty()) continue
-                val isFree = entry.isFreeVod()
-                val finalTitle = buildEpisodeTitle(
-                    rawTitle = entry.episode?.title,
-                    epCounter = epCounter,
-                    groupName = null,
-                    isFree = isFree,
-                )
-                episodes.add(
-                    newEpisode("$mainUrl/video/episode/$epId") {
-                        this.name = finalTitle
-                        this.season = 1
-                        this.episode = epCounter
-                        this.description = entry.episode?.content
-                        this.posterUrl = entry.thumbComponent?.toUrl()
-                    }
-                )
-                epCounter++
-            }
+            val entries = fetchAllSeriesPrograms(seriesId = seriesId, seasonId = null, headers = headers)
+            appendEntries(
+                entries = entries,
+                seasonNumber = 1,
+                groupName = null,
+                logTag = "fallback programs",
+            )
         }
 
         Log.d(TAG, "[LOAD] selesai — total episodes=${episodes.size}")
