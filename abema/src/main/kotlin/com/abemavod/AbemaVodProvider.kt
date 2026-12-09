@@ -518,6 +518,17 @@ class AbemaVodProvider : MainAPI() {
         return termsList.any { it.onDemandType == 3 }
     }
 
+    private fun buildEpisodeTitle(
+        rawTitle: String?,
+        epCounter: Int,
+        groupName: String? = null,
+        isFree: Boolean,
+    ): String {
+        val baseTitle = rawTitle?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+        val withGroup = if (!groupName.isNullOrBlank()) "$groupName - $baseTitle" else baseTitle
+        return if (isFree) withGroup else "[NONFREE] $withGroup"
+    }
+
     override suspend fun load(url: String): LoadResponse {
         val seriesId = url.substringAfter("/video/title/").substringBefore("?").substringBefore("/").trim()
         Log.d(TAG, "[LOAD] url='$url' seriesId='$seriesId'")
@@ -567,14 +578,18 @@ class AbemaVodProvider : MainAPI() {
                             ).parsedSafe<EpisodeGroupContentsResponse>()
                         }.onFailure { Log.w(TAG, "[LOAD] group $gid gagal: ${it.message}") }.getOrNull()
 
-                        var added = 0
+                        var freeCount = 0
+                        var nonFreeCount = 0
                         for (entry in grpResp?.episodeGroupContents.orEmpty()) {
-                            if (!entry.isFreeVod()) continue
                             val epId = entry.id?.trim().orEmpty()
                             if (epId.isEmpty()) continue
-                            val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
-                            val groupPrefix = grp.name?.takeIf { it.isNotBlank() }
-                            val finalTitle = if (groupPrefix != null) "$groupPrefix - $epTitle" else epTitle
+                            val isFree = entry.isFreeVod()
+                            val finalTitle = buildEpisodeTitle(
+                                rawTitle = entry.episode?.title,
+                                epCounter = epCounter,
+                                groupName = grp.name,
+                                isFree = isFree,
+                            )
                             episodes.add(
                                 newEpisode("$mainUrl/video/episode/$epId") {
                                     this.name = finalTitle
@@ -585,9 +600,12 @@ class AbemaVodProvider : MainAPI() {
                                 }
                             )
                             epCounter++
-                            added++
+                            if (isFree) freeCount++ else nonFreeCount++
                         }
-                        Log.d(TAG, "[LOAD]   group $gid name='${grp.name}' added=$added")
+                        Log.d(
+                            TAG,
+                            "[LOAD]   group $gid name='${grp.name}' added=${freeCount + nonFreeCount} (free=$freeCount, nonfree=$nonFreeCount)",
+                        )
                     }
                 } else {
                     val progResp = runCatching {
@@ -604,15 +622,21 @@ class AbemaVodProvider : MainAPI() {
                         ).parsedSafe<SeriesProgramsResponse>()
                     }.onFailure { Log.w(TAG, "[LOAD] programs season $sid gagal: ${it.message}") }.getOrNull()
 
-                    var added = 0
+                    var freeCount = 0
+                    var nonFreeCount = 0
                     for (entry in progResp?.programs.orEmpty()) {
-                        if (!entry.isFreeVod()) continue
                         val epId = entry.id?.trim().orEmpty()
                         if (epId.isEmpty()) continue
-                        val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                        val isFree = entry.isFreeVod()
+                        val finalTitle = buildEpisodeTitle(
+                            rawTitle = entry.episode?.title,
+                            epCounter = epCounter,
+                            groupName = null,
+                            isFree = isFree,
+                        )
                         episodes.add(
                             newEpisode("$mainUrl/video/episode/$epId") {
-                                this.name = epTitle
+                                this.name = finalTitle
                                 this.season = seasonSeq
                                 this.episode = epCounter
                                 this.description = entry.episode?.content
@@ -620,9 +644,12 @@ class AbemaVodProvider : MainAPI() {
                             }
                         )
                         epCounter++
-                        added++
+                        if (isFree) freeCount++ else nonFreeCount++
                     }
-                    Log.d(TAG, "[LOAD]   programs season=$sid added=$added")
+                    Log.d(
+                        TAG,
+                        "[LOAD]   programs season=$sid added=${freeCount + nonFreeCount} (free=$freeCount, nonfree=$nonFreeCount)",
+                    )
                 }
             }
         } else {
@@ -637,13 +664,18 @@ class AbemaVodProvider : MainAPI() {
             }.onFailure { Log.w(TAG, "[LOAD] fallback programs gagal: ${it.message}") }.getOrNull()
 
             for (entry in progResp?.programs.orEmpty()) {
-                if (!entry.isFreeVod()) continue
                 val epId = entry.id?.trim().orEmpty()
                 if (epId.isEmpty()) continue
-                val epTitle = entry.episode?.title?.takeIf { it.isNotBlank() } ?: "Episode $epCounter"
+                val isFree = entry.isFreeVod()
+                val finalTitle = buildEpisodeTitle(
+                    rawTitle = entry.episode?.title,
+                    epCounter = epCounter,
+                    groupName = null,
+                    isFree = isFree,
+                )
                 episodes.add(
                     newEpisode("$mainUrl/video/episode/$epId") {
-                        this.name = epTitle
+                        this.name = finalTitle
                         this.season = 1
                         this.episode = epCounter
                         this.description = entry.episode?.content
