@@ -124,11 +124,37 @@ class RakutenChannelProvider : MainAPI() {
     // --- MAIN PAGE & PAGINATION ---
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        if (page == 1) {
+        // Jika request.data kosong/tidak valid, muat semua channel dari endpoint utama
+        val requestedChannelId = request.data.removePrefix("ch:").toIntOrNull()
+
+        if (requestedChannelId == null || page == 1) {
             val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
                 .parsedSafe<ApiResponse>() ?: throw ErrorLoadingException("Gagal memuat API Rakuten Channel")
 
-            val homeLists = res.data?.mapNotNull { channel ->
+            val allChannels = res.data ?: emptyList()
+
+            // Jika user menekan tombol More pada channel tertentu dan page > 1
+            if (requestedChannelId != null && page > 1) {
+                val pageSize = 10
+                val pagedUrl = "$apiBase/channel-vod?channelId=$requestedChannelId&platform=WEB&pageSize=$pageSize&pageNo=$page"
+                val pagedRes = app.get(pagedUrl, headers = getHeaders()).parsedSafe<ApiResponse>()
+                val targetChannel = pagedRes?.data?.firstOrNull() ?: allChannels.find { it.id == requestedChannelId }
+                val items = targetChannel?.vods?.mapNotNull { it.toSearchResponse(targetChannel) } ?: emptyList()
+                val totalCount = pagedRes?.page?.totalCount ?: 0
+                val hasNext = items.isNotEmpty() && ((page * pageSize) < totalCount || items.size == pageSize)
+
+                return newHomePageResponse(
+                    list = HomePageList(
+                        name = targetChannel?.title ?: request.name,
+                        list = items,
+                        isHorizontalImages = true
+                    ),
+                    hasNext = hasNext
+                )
+            }
+
+            // Halaman utama: tampilkan seluruh channel beserta 10 VOD awal per channel
+            val homeLists = allChannels.mapNotNull { channel ->
                 val items = channel.vods?.mapNotNull { vod ->
                     vod.toSearchResponse(channel)
                 } ?: emptyList()
@@ -140,25 +166,25 @@ class RakutenChannelProvider : MainAPI() {
                     list = items,
                     isHorizontalImages = true
                 )
-            } ?: emptyList()
+            }
 
-            return newHomePageResponse(homeLists, hasNext = false)
+            return newHomePageResponse(homeLists, hasNext = true)
         }
 
-        val channelId = request.data.toIntOrNull() ?: return newHomePageResponse(emptyList(), false)
+        // Pagination next page untuk channel yang dipilih (page >= 2)
         val pageSize = 10
-        val url = "$apiBase/channel-vod?channelId=$channelId&platform=WEB&pageSize=$pageSize&pageNo=$page"
+        val url = "$apiBase/channel-vod?channelId=$requestedChannelId&platform=WEB&pageSize=$pageSize&pageNo=$page"
         val res = app.get(url, headers = getHeaders()).parsedSafe<ApiResponse>()
 
         val channel = res?.data?.firstOrNull()
         val items = channel?.vods?.mapNotNull { it.toSearchResponse(channel) } ?: emptyList()
 
         val totalCount = res?.page?.totalCount ?: 0
-        val hasNext = (page * pageSize) < totalCount
+        val hasNext = items.isNotEmpty() && ((page * pageSize) < totalCount || items.size == pageSize)
 
         return newHomePageResponse(
             list = HomePageList(
-                name = request.name,
+                name = channel?.title ?: request.name,
                 list = items,
                 isHorizontalImages = true
             ),
@@ -270,6 +296,21 @@ class RakutenChannelProvider : MainAPI() {
         if (!widevineToken.isNullOrBlank()) {
             val licenseUrl = "$EZDRM_PROXY$widevineToken"
 
+            // Menggunakan newExtractorLink dengan ExtractorLinkType.M3U8 agar ExoPlayer
+            // tetap menggunakan HlsMediaSource (bukan DashManifestParser) untuk playlist #EXTM3U
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name = "${this.name} (Widevine)",
+                    url = streamUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.headers = getHeaders()
+                }
+            )
+
+            // Sertakan juga DrmExtractorLink khusus Widevine jika player mendukung DRM HLS
             callback.invoke(
                 newDrmExtractorLink(
                     source = this.name,
