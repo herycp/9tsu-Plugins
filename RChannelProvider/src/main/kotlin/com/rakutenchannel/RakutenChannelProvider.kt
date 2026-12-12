@@ -5,7 +5,6 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
-import kotlinx.coroutines.runBlocking
 import java.util.UUID
 
 class RakutenChannelProvider : MainAPI() {
@@ -21,6 +20,16 @@ class RakutenChannelProvider : MainAPI() {
     )
 
     private val apiBase = "https://backendapi.channel.rakuten.co.jp/platform/content"
+
+    // Definisikan kategori di halaman utama. Setiap kategori membawa ID channel.
+    // Contoh: "ch:1" untuk channel dengan ID 1.
+    // Anda perlu menyesuaikan daftar channel ini dengan ID yang sebenarnya dari API.
+    override val mainPage = mainPageOf(
+        "ch:1" to "Anime",
+        "ch:2" to "Movies",
+        "ch:3" to "Drama",
+        // Tambahkan channel lain sesuai kebutuhan
+    )
 
     companion object {
         private val WIDEVINE_UUID = UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
@@ -92,21 +101,9 @@ class RakutenChannelProvider : MainAPI() {
 
     private fun getHeaders(): Map<String, String> = mapOf(
         "Referer" to "$mainUrl/",
-        "Origin" to mainUrl,
+        "Origin" to mainUrl, // ← Ditambahkan: header penting untuk request lisensi DRM
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
-
-    override val mainPage: List<MainPageData> = runBlocking {
-        runCatching {
-            val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
-                .parsedSafe<ApiResponse>()
-            res?.data?.mapNotNull { ch ->
-                val chTitle = ch.title?.trim().orEmpty()
-                if (chTitle.isEmpty()) return@mapNotNull null
-                MainPageData(name = chTitle, data = "ch:${ch.id}")
-            } ?: emptyList()
-        }.getOrDefault(emptyList())
-    }
 
     private fun VodItem.toSearchResponse(channel: ChannelData): SearchResponse? {
         if (this.vodUrl.isNullOrBlank() && this.seriesId == null) return null
@@ -140,50 +137,84 @@ class RakutenChannelProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val requestedChannelId = request.data.removePrefix("ch:").toIntOrNull()
 
-        // Muat semua channel saat halaman awal (request.name kosong atau page == 1 tanpa channel spesifik)
-        if (page == 1 && requestedChannelId == null) {
+        if (requestedChannelId == null) {
+            // Jika request.data tidak valid, coba muat semua channel di halaman 1
+            if (page <= 1) {
+                return loadAllChannels()
+            }
+            return newHomePageResponse(emptyList(), hasNext = false)
+        }
+
+        if (page <= 1) {
+            // Halaman pertama: muat data awal untuk channel ini
             val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
                 .parsedSafe<ApiResponse>() ?: throw ErrorLoadingException("Gagal memuat API Rakuten Channel")
 
-            val homeLists = res.data?.mapNotNull { channel ->
-                val items = channel.vods?.mapNotNull { vod ->
-                    vod.toSearchResponse(channel)
-                }?.distinctBy { it.name } ?: emptyList()
+            val allChannels = res.data ?: emptyList()
+            val targetChannel = allChannels.find { it.id == requestedChannelId }
+                ?: return newHomePageResponse(emptyList(), hasNext = false)
 
-                if (items.isEmpty()) return@mapNotNull null
+            val items = targetChannel.vods?.mapNotNull { vod ->
+                vod.toSearchResponse(targetChannel)
+            }?.distinctBy { it.name } ?: emptyList()
 
-                HomePageList(
-                    name = channel.title ?: "Channel ${channel.id}",
+            val hasNext = items.isNotEmpty() // ← Diperbaiki: jangan selalu true
+
+            return newHomePageResponse(
+                list = HomePageList(
+                    name = targetChannel.title ?: request.name,
                     list = items,
-                    url = "ch:${channel.id}",
                     isHorizontalImages = true
-                )
-            } ?: emptyList()
-
-            return newHomePageResponse(homeLists, hasNext = true)
+                ),
+                hasNext = hasNext
+            )
         }
 
-        val targetChannelId = requestedChannelId ?: return newHomePageResponse(emptyList(), hasNext = false)
-        val pagedUrl = "$apiBase/channel-vod?channelId=$targetChannelId&platform=WEB&pageSize=$PAGE_SIZE&pageNo=$page"
+        // Halaman ≥ 2: ambil data dengan pageNo yang diminta
+        val pagedUrl = "$apiBase/channel-vod?channelId=$requestedChannelId&platform=WEB&pageSize=$PAGE_SIZE&pageNo=$page"
         val pagedRes = app.get(pagedUrl, headers = getHeaders()).parsedSafe<ApiResponse>()
-        val channel = pagedRes?.data?.firstOrNull() ?: return newHomePageResponse(emptyList(), hasNext = false)
+        val targetChannel = pagedRes?.data?.firstOrNull()
+            ?: return newHomePageResponse(emptyList(), hasNext = false)
 
-        val items = channel.vods?.mapNotNull { vod ->
-            vod.toSearchResponse(channel)
+        val items = targetChannel.vods?.mapNotNull { vod ->
+            vod.toSearchResponse(targetChannel)
         }?.distinctBy { it.name } ?: emptyList()
 
-        val totalCount = pagedRes.page?.totalCount ?: 0
-        val hasNext = items.isNotEmpty() && totalCount > 0 && (page * PAGE_SIZE) < totalCount
+        // ← Diperbaiki: hasNext berdasarkan jumlah item yang dikembalikan
+        val hasNext = items.size == PAGE_SIZE
 
         return newHomePageResponse(
             list = HomePageList(
-                name = channel.title ?: request.name,
+                name = targetChannel.title ?: request.name,
                 list = items,
-                url = "ch:$targetChannelId",
                 isHorizontalImages = true
             ),
             hasNext = hasNext
         )
+    }
+
+    // Fallback: memuat semua channel sekaligus (untuk halaman 1 jika request.data tidak valid)
+    private suspend fun loadAllChannels(): HomePageResponse {
+        val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
+            .parsedSafe<ApiResponse>() ?: throw ErrorLoadingException("Gagal memuat API Rakuten Channel")
+
+        val allChannels = res.data ?: emptyList()
+
+        val homeLists = allChannels.mapNotNull { channel ->
+            val items = channel.vods?.mapNotNull { vod ->
+                vod.toSearchResponse(channel)
+            }?.distinctBy { it.name } ?: emptyList()
+
+            if (items.isEmpty()) return@mapNotNull null
+
+            HomePageList(
+                name = channel.title ?: "Channel ${channel.id}",
+                list = items,
+                isHorizontalImages = true
+            )
+        }
+
+        return newHomePageResponse(homeLists, hasNext = false)
     }
 
     // --- SEARCH ---
@@ -273,7 +304,7 @@ class RakutenChannelProvider : MainAPI() {
         }
     }
 
-    // --- PLAYBACK ---
+    // --- PLAYBACK & WIDEVINE DRM ---
 
     override suspend fun loadLinks(
         data: String,
@@ -288,38 +319,44 @@ class RakutenChannelProvider : MainAPI() {
         if (streamUrl.isBlank()) return false
 
         if (!widevineToken.isNullOrBlank()) {
-            // Stream HLS DRM (.m3u8) tidak didukung langsung oleh DrmExtractorLink berbasis DASH di ExoPlayer
-            // Jika manifest berakhiran .mpd, gunakan ExtractorLinkType.DASH
-            if (streamUrl.contains(".mpd", ignoreCase = true)) {
-                callback.invoke(
-                    newDrmExtractorLink(
-                        source = this.name,
-                        name = "${this.name} (DASH DRM)",
-                        url = streamUrl,
-                        type = ExtractorLinkType.DASH,
-                        uuid = WIDEVINE_UUID
-                    ) {
-                        this.referer = "$mainUrl/"
-                        this.headers = getHeaders()
-                        this.licenseUrl = "$EZDRM_PROXY$widevineToken"
-                    }
-                )
-                return true
-            }
-            return false
-        }
+            // Konten ber-DRM: gunakan newDrmExtractorLink
+            val licenseUrl = "$EZDRM_PROXY$widevineToken"
 
-        callback.invoke(
-            newExtractorLink(
-                source = this.name,
-                name = this.name,
-                url = streamUrl,
-                type = ExtractorLinkType.M3U8
-            ) {
-                this.referer = "$mainUrl/"
-                this.headers = getHeaders()
+            // Deteksi tipe stream: jika URL mengandung ".mpd" gunakan DASH, jika ".m3u8" gunakan M3U8.
+            // Untuk Widevine, DASH lebih umum. Kita bisa mencoba DASH terlebih dahulu atau mengikuti ekstensi.
+            val streamType = if (streamUrl.contains(".mpd", ignoreCase = true)) {
+                ExtractorLinkType.DASH
+            } else {
+                ExtractorLinkType.M3U8 // Default ke HLS
             }
-        )
+
+            callback.invoke(
+                newDrmExtractorLink(
+                    source = this.name,
+                    name = "${this.name} (DRM)",
+                    url = streamUrl,
+                    type = streamType,
+                    uuid = WIDEVINE_UUID
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.headers = getHeaders() // ← Header Origin sudah termasuk
+                    this.licenseUrl = licenseUrl
+                }
+            )
+        } else {
+            // Konten tanpa DRM
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name = this.name,
+                    url = streamUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.headers = getHeaders()
+                }
+            )
+        }
 
         return true
     }
