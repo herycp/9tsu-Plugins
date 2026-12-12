@@ -22,7 +22,6 @@ class RakutenChannelProvider : MainAPI() {
     private val apiBase = "https://backendapi.channel.rakuten.co.jp/platform/content"
 
     companion object {
-        // UUID standar untuk Widevine DRM di ExoPlayer/Media3
         private val WIDEVINE_UUID = UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
         private const val EZDRM_PROXY = "https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token="
     }
@@ -76,7 +75,6 @@ class RakutenChannelProvider : MainAPI() {
         @JsonProperty("vodStart") val vodStart: String? = null
     )
 
-    // Payload internal untuk dikirim antar halaman (Home -> Load -> LoadLinks)
     data class LoadPayload(
         val vod: VodItem,
         val widevineToken: String? = null,
@@ -97,10 +95,8 @@ class RakutenChannelProvider : MainAPI() {
     )
 
     private fun VodItem.toSearchResponse(channel: ChannelData): SearchResponse? {
-        // Filter item yang tidak punya vodUrl (misal vodStatus == 0 dan url kosong)
         if (this.vodUrl.isNullOrBlank() && this.seriesId == null) return null
 
-        // Ketentuan 1: Gunakan seriesTitle jika ada, jika tidak gunakan title
         val displayTitle = if (!this.seriesTitle.isNullOrBlank()) {
             this.seriesTitle
         } else {
@@ -128,7 +124,6 @@ class RakutenChannelProvider : MainAPI() {
     // --- MAIN PAGE & PAGINATION ---
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // Halaman 1: Ambil semua channel beserta 10 VOD awalnya
         if (page == 1) {
             val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
                 .parsedSafe<ApiResponse>() ?: throw ErrorLoadingException("Gagal memuat API Rakuten Channel")
@@ -140,7 +135,6 @@ class RakutenChannelProvider : MainAPI() {
 
                 if (items.isEmpty()) return@mapNotNull null
 
-                // Simpan channelId di URL request agar pagination tahu channel mana yang dibuka
                 HomePageList(
                     name = channel.title ?: "Channel ${channel.id}",
                     list = items,
@@ -151,7 +145,6 @@ class RakutenChannelProvider : MainAPI() {
             return newHomePageResponse(homeLists, hasNext = false)
         }
 
-        // Untuk pagination per kategori (jika dipanggil via mainPage list)
         val channelId = request.data.toIntOrNull() ?: return newHomePageResponse(emptyList(), false)
         val pageSize = 10
         val url = "$apiBase/channel-vod?channelId=$channelId&platform=WEB&pageSize=$pageSize&pageNo=$page"
@@ -210,7 +203,6 @@ class RakutenChannelProvider : MainAPI() {
         val year = vod.vodStart?.take(4)?.toIntOrNull()
         val tags = listOfNotNull(vod.genreName, payload.channelTitle)
 
-        // Jika memiliki seriesId -> Multi Episode (TvSeries)
         if (isSeries) {
             val channelId = vod.channelId ?: 0
             val seasonId = vod.seasonId ?: 0
@@ -246,7 +238,6 @@ class RakutenChannelProvider : MainAPI() {
             }
         }
 
-        // Jika tidak memiliki seriesId -> Single / Movie
         val movieLinkData = LinkPayload(
             url = vod.vodUrl ?: throw ErrorLoadingException("Stream URL tidak tersedia"),
             widevineToken = payload.widevineToken
@@ -277,13 +268,7 @@ class RakutenChannelProvider : MainAPI() {
         if (streamUrl.isBlank()) return false
 
         if (!widevineToken.isNullOrBlank()) {
-            // Channel dengan perlindungan DRM Widevine (EZDRM)
             val licenseUrl = "$EZDRM_PROXY$widevineToken"
-            val drmHeaders = mapOf(
-                "Content-Type" to "application/octet-stream",
-                "Referer" to "$mainUrl/",
-                "Origin" to mainUrl
-            )
 
             callback.invoke(
                 newDrmExtractorLink(
@@ -296,11 +281,9 @@ class RakutenChannelProvider : MainAPI() {
                     this.referer = "$mainUrl/"
                     this.headers = getHeaders()
                     this.licenseUrl = licenseUrl
-                    this.licenseHeaders = drmHeaders
                 }
             )
         } else {
-            // Channel tanpa DRM (HLS Biasa)
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
