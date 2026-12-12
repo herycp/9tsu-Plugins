@@ -52,7 +52,8 @@ import kotlin.concurrent.thread
 
 class AbemaVodProvider : MainAPI() {
     override var mainUrl = "https://abema.tv"
-    override var name = "Abema VOD"
+    override var name = "Abema"
+    override var lang = "ja"
     override val hasMainPage = true
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.TvSeries, TvType.Anime)
