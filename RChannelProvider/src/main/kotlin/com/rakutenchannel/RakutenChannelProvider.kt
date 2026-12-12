@@ -24,6 +24,7 @@ class RakutenChannelProvider : MainAPI() {
     companion object {
         private val WIDEVINE_UUID = UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
         private const val EZDRM_PROXY = "https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token="
+        private const val PAGE_SIZE = 10
     }
 
     // --- DATA MODELS ---
@@ -124,40 +125,18 @@ class RakutenChannelProvider : MainAPI() {
     // --- MAIN PAGE & PAGINATION ---
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // Jika request.data kosong/tidak valid, muat semua channel dari endpoint utama
         val requestedChannelId = request.data.removePrefix("ch:").toIntOrNull()
 
-        if (requestedChannelId == null || page == 1) {
+        if (page <= 1) {
             val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
                 .parsedSafe<ApiResponse>() ?: throw ErrorLoadingException("Gagal memuat API Rakuten Channel")
 
             val allChannels = res.data ?: emptyList()
 
-            // Jika user menekan tombol More pada channel tertentu dan page > 1
-            if (requestedChannelId != null && page > 1) {
-                val pageSize = 10
-                val pagedUrl = "$apiBase/channel-vod?channelId=$requestedChannelId&platform=WEB&pageSize=$pageSize&pageNo=$page"
-                val pagedRes = app.get(pagedUrl, headers = getHeaders()).parsedSafe<ApiResponse>()
-                val targetChannel = pagedRes?.data?.firstOrNull() ?: allChannels.find { it.id == requestedChannelId }
-                val items = targetChannel?.vods?.mapNotNull { it.toSearchResponse(targetChannel) } ?: emptyList()
-                val totalCount = pagedRes?.page?.totalCount ?: 0
-                val hasNext = items.isNotEmpty() && ((page * pageSize) < totalCount || items.size == pageSize)
-
-                return newHomePageResponse(
-                    list = HomePageList(
-                        name = targetChannel?.title ?: request.name,
-                        list = items,
-                        isHorizontalImages = true
-                    ),
-                    hasNext = hasNext
-                )
-            }
-
-            // Halaman utama: tampilkan seluruh channel beserta 10 VOD awal per channel
             val homeLists = allChannels.mapNotNull { channel ->
                 val items = channel.vods?.mapNotNull { vod ->
                     vod.toSearchResponse(channel)
-                } ?: emptyList()
+                }?.distinctBy { it.name } ?: emptyList()
 
                 if (items.isEmpty()) return@mapNotNull null
 
@@ -171,20 +150,25 @@ class RakutenChannelProvider : MainAPI() {
             return newHomePageResponse(homeLists, hasNext = true)
         }
 
-        // Pagination next page untuk channel yang dipilih (page >= 2)
-        val pageSize = 10
-        val url = "$apiBase/channel-vod?channelId=$requestedChannelId&platform=WEB&pageSize=$pageSize&pageNo=$page"
-        val res = app.get(url, headers = getHeaders()).parsedSafe<ApiResponse>()
+        // Halaman >= 2: ambil khusus dari endpoint channel-vod dengan pageNo yang diminta
+        if (requestedChannelId == null) {
+            return newHomePageResponse(emptyList(), hasNext = false)
+        }
 
-        val channel = res?.data?.firstOrNull()
-        val items = channel?.vods?.mapNotNull { it.toSearchResponse(channel) } ?: emptyList()
+        val pagedUrl = "$apiBase/channel-vod?channelId=$requestedChannelId&platform=WEB&pageSize=$PAGE_SIZE&pageNo=$page"
+        val pagedRes = app.get(pagedUrl, headers = getHeaders()).parsedSafe<ApiResponse>()
+        val targetChannel = pagedRes?.data?.firstOrNull() ?: return newHomePageResponse(emptyList(), hasNext = false)
 
-        val totalCount = res?.page?.totalCount ?: 0
-        val hasNext = items.isNotEmpty() && ((page * pageSize) < totalCount || items.size == pageSize)
+        val items = targetChannel.vods?.mapNotNull { vod ->
+            vod.toSearchResponse(targetChannel)
+        }?.distinctBy { it.name } ?: emptyList()
+
+        val totalCount = pagedRes.page?.totalCount ?: 0
+        val hasNext = items.isNotEmpty() && totalCount > 0 && (page * PAGE_SIZE) < totalCount
 
         return newHomePageResponse(
             list = HomePageList(
-                name = channel?.title ?: request.name,
+                name = targetChannel.title ?: request.name,
                 list = items,
                 isHorizontalImages = true
             ),
@@ -296,21 +280,6 @@ class RakutenChannelProvider : MainAPI() {
         if (!widevineToken.isNullOrBlank()) {
             val licenseUrl = "$EZDRM_PROXY$widevineToken"
 
-            // Menggunakan newExtractorLink dengan ExtractorLinkType.M3U8 agar ExoPlayer
-            // tetap menggunakan HlsMediaSource (bukan DashManifestParser) untuk playlist #EXTM3U
-            callback.invoke(
-                newExtractorLink(
-                    source = this.name,
-                    name = "${this.name} (Widevine)",
-                    url = streamUrl,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = "$mainUrl/"
-                    this.headers = getHeaders()
-                }
-            )
-
-            // Sertakan juga DrmExtractorLink khusus Widevine jika player mendukung DRM HLS
             callback.invoke(
                 newDrmExtractorLink(
                     source = this.name,
