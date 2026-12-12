@@ -32,16 +32,14 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // ============================================================
-    // DYNAMIC MAIN PAGE (Konsep dari Abema)
+    // DYNAMIC MAIN PAGE (Mengambil daftar channel secara dinamis)
     // ============================================================
-    // Mengambil daftar channel secara dinamis dari API saat aplikasi dimuat
     override val mainPage = runBlocking {
         try {
             val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
                 .parsedSafe<ApiResponse>()
             res?.data?.map { channel ->
                 val chTitle = channel.title ?: "Channel ${channel.id}"
-                // Data akan berisi "ch:ID"
                 MainPageData(chTitle, "ch:${channel.id}")
             } ?: emptyList()
         } catch (e: Exception) {
@@ -149,7 +147,7 @@ class RakutenChannelProvider : MainAPI() {
     // MAIN PAGE PAGINATION
     // ============================================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // 1. Jika request.name kosong (Halaman Depan Utama)
+        // Halaman Depan Utama
         if (request.name.isNullOrBlank()) {
             if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
 
@@ -171,11 +169,10 @@ class RakutenChannelProvider : MainAPI() {
                     isHorizontalImages = true
                 )
             }
-            // hasNext = false karena pagination ditangani per-tab channel
             return newHomePageResponse(homeLists, hasNext = false)
         }
 
-        // 2. Jika request.name tidak kosong (User membuka tab channel tertentu)
+        // Pagination untuk tab channel spesifik
         val requestedChannelId = request.data?.removePrefix("ch:")?.toIntOrNull()
             ?: return newHomePageResponse(emptyList(), hasNext = false)
 
@@ -187,7 +184,6 @@ class RakutenChannelProvider : MainAPI() {
             vod.toSearchResponse(targetChannel)
         }?.distinctBy { it.name } ?: emptyList()
 
-        // Perbaikan Pagination: Gunakan perbandingan totalCount atau pageSize
         val totalCount = pagedRes.page?.totalCount ?: 0
         val hasNext = if (totalCount > 0) {
             (page * PAGE_SIZE) < totalCount
@@ -206,7 +202,6 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // --- SEARCH ---
-
     override suspend fun search(query: String): List<SearchResponse> {
         val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
             .parsedSafe<ApiResponse>() ?: return emptyList()
@@ -227,7 +222,6 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // --- DETAIL PAGE (SERIES VS SINGLE/MOVIE) ---
-
     override suspend fun load(url: String): LoadResponse {
         val payload = parseJson<LoadPayload>(url)
         val vod = payload.vod
@@ -293,7 +287,6 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // --- PLAYBACK & WIDEVINE DRM ---
-
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -308,21 +301,24 @@ class RakutenChannelProvider : MainAPI() {
 
         if (!widevineToken.isNullOrBlank()) {
             val licenseUrl = "$EZDRM_PROXY$widevineToken"
+            Log.d(TAG, "Mencoba DRM HLS: URL=$streamUrl, License=$licenseUrl")
 
             callback.invoke(
                 newDrmExtractorLink(
                     source = this.name,
                     name = "${this.name} (DRM)",
                     url = streamUrl,
+                    // Memaksa tipe M3U8 karena URL berakhiran .m3u8
                     type = ExtractorLinkType.M3U8,
                     uuid = WIDEVINE_UUID
                 ) {
                     this.referer = "$mainUrl/"
-                    this.headers = getHeaders() // Header Origin sudah ada di sini
+                    this.headers = getHeaders() 
                     this.licenseUrl = licenseUrl
                 }
             )
         } else {
+            // Fallback untuk konten non-DRM
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
