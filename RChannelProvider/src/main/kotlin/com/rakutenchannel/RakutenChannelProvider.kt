@@ -243,15 +243,12 @@ class RakutenChannelProvider : MainAPI() {
 
         if (streamUrl.isBlank()) return false
 
-        // Jika ada token DRM, kita gunakan trik Server M3U Lokal
         if (!widevineToken.isNullOrBlank()) {
             val licenseUrl = "$EZDRM_PROXY$widevineToken"
             
-            // Pastikan server menyala
             ensureProxyStarted()
 
             if (proxyPort != -1) {
-                // Buat URL lokal yang mengarah ke server kita
                 val encodedStream = URLEncoder.encode(streamUrl, "UTF-8")
                 val encodedLicense = URLEncoder.encode(licenseUrl, "UTF-8")
                 val localPlaylistUrl = "http://127.0.0.1:$proxyPort/playlist.m3u?stream=$encodedStream&license=$encodedLicense"
@@ -263,7 +260,7 @@ class RakutenChannelProvider : MainAPI() {
                         source = this.name,
                         name = "${this.name} (DRM M3U)",
                         url = localPlaylistUrl,
-                        type = ExtractorLinkType.M3U8 // Anggap saja M3U8 agar CS membukanya
+                        type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = "$mainUrl/"
                         this.headers = getHeaders()
@@ -273,7 +270,6 @@ class RakutenChannelProvider : MainAPI() {
                 Log.e(TAG, "Gagal menjalankan server lokal.")
             }
         } else {
-            // Fallback tanpa DRM
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
@@ -291,7 +287,7 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // ============================================================
-    // SERVER M3U LOKAL (TRIK UNTUK KODI / OTT NAVIGATOR)
+    // SERVER M3U LOKAL (TANPA HEADER DI KODIPROP)
     // ============================================================
     private fun ensureProxyStarted() {
         synchronized(this) {
@@ -317,7 +313,6 @@ class RakutenChannelProvider : MainAPI() {
                                         val path = requestLine.split(" ").getOrElse(1) { "/" }
                                         val output = BufferedOutputStream(sock.getOutputStream())
 
-                                        // Baca header request sampai habis
                                         var line = input.readLine()
                                         while (line != null && line.isNotEmpty()) line = input.readLine()
 
@@ -325,10 +320,9 @@ class RakutenChannelProvider : MainAPI() {
                                             val streamUrl = extractQueryParam(path, "stream")
                                             val licenseUrl = extractQueryParam(path, "license")
 
-                                            // Format KODIPROP untuk Widevine HLS (Standar Kodi/OTT Navigator)
-                                            // Format: license_url|headers|R{SSM}|
-                                            val headerStr = "Origin=https://channel.rakuten.co.jp&Referer=https://channel.rakuten.co.jp/"
-                                            val kodiPropLicense = "$licenseUrl|$headerStr|R{SSM}|"
+                                            // PERUBAHAN ADA DI SINI: 
+                                            // Hanya menyisakan URL lisensi dan R{SSM} tanpa header Origin/Referer
+                                            val kodiPropLicense = "$licenseUrl|R{SSM}|"
 
                                             val m3uContent = """
                                                 #EXTM3U
@@ -342,7 +336,7 @@ class RakutenChannelProvider : MainAPI() {
                                             output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
                                             output.write(bytes)
                                             output.flush()
-                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U ke player.")
+                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U (No Header) ke player.")
                                         } else {
                                             output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
                                             output.flush()
