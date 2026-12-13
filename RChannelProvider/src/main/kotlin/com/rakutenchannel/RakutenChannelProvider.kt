@@ -7,7 +7,12 @@ import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import kotlinx.coroutines.runBlocking
+import java.io.BufferedOutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.URLEncoder
 import java.util.UUID
+import kotlin.concurrent.thread
 
 class RakutenChannelProvider : MainAPI() {
     override var mainUrl = "https://channel.rakuten.co.jp"
@@ -24,16 +29,17 @@ class RakutenChannelProvider : MainAPI() {
     private val apiBase = "https://backendapi.channel.rakuten.co.jp/platform/content"
     private val TAG = "RakutenProvider"
 
+    // --- VARIABEL UNTUK SERVER LOKAL ---
+    private var proxyServer: ServerSocket? = null
+    private var proxyPort: Int = -1
+
     companion object {
         private val WIDEVINE_UUID = UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
-        // Format URL persis seperti cURL yang Anda berikan
         private const val EZDRM_PROXY = "https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token="
         private const val PAGE_SIZE = 10
     }
 
-    // ============================================================
-    // DYNAMIC MAIN PAGE (Mengambil daftar channel secara dinamis)
-    // ============================================================
+    // --- DYNAMIC MAIN PAGE ---
     override val mainPage = runBlocking {
         try {
             val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
@@ -49,7 +55,6 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // --- DATA MODELS ---
-
     data class ApiResponse(
         @JsonProperty("status") val status: Int? = null,
         @JsonProperty("page") val page: PageInfo? = null,
@@ -109,22 +114,16 @@ class RakutenChannelProvider : MainAPI() {
     )
 
     // --- HELPER FUNCTIONS ---
-
     private fun getHeaders(): Map<String, String> = mapOf(
         "Referer" to "$mainUrl/",
-        "Origin" to mainUrl, // Wajib untuk CORS EZDRM Widevine
+        "Origin" to mainUrl,
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
 
     private fun VodItem.toSearchResponse(channel: ChannelData): SearchResponse? {
         if (this.vodUrl.isNullOrBlank() && this.seriesId == null) return null
 
-        val displayTitle = if (!this.seriesTitle.isNullOrBlank()) {
-            this.seriesTitle
-        } else {
-            this.title ?: "Untitled"
-        }
-
+        val displayTitle = if (!this.seriesTitle.isNullOrBlank()) this.seriesTitle else this.title ?: "Untitled"
         val isSeries = this.seriesId != null
         val payload = LoadPayload(
             vod = this,
@@ -133,87 +132,48 @@ class RakutenChannelProvider : MainAPI() {
         ).toJson()
 
         return if (isSeries) {
-            newTvSeriesSearchResponse(displayTitle, payload, TvType.TvSeries) {
-                this.posterUrl = thumbnailUrl ?: channel.thumbnailUrl
-            }
+            newTvSeriesSearchResponse(displayTitle, payload, TvType.TvSeries) { this.posterUrl = thumbnailUrl ?: channel.thumbnailUrl }
         } else {
-            newMovieSearchResponse(displayTitle, payload, TvType.Movie) {
-                this.posterUrl = thumbnailUrl ?: channel.thumbnailUrl
-            }
+            newMovieSearchResponse(displayTitle, payload, TvType.Movie) { this.posterUrl = thumbnailUrl ?: channel.thumbnailUrl }
         }
     }
 
-    // ============================================================
-    // MAIN PAGE PAGINATION
-    // ============================================================
+    // --- MAIN PAGE & PAGINATION ---
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // Halaman Depan Utama
         if (request.name.isNullOrBlank()) {
             if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
-
-            val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
-                .parsedSafe<ApiResponse>() ?: return newHomePageResponse(emptyList(), hasNext = false)
-
+            val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders()).parsedSafe<ApiResponse>() ?: return newHomePageResponse(emptyList(), hasNext = false)
             val allChannels = res.data ?: emptyList()
-
             val homeLists = allChannels.mapNotNull { channel ->
-                val items = channel.vods?.mapNotNull { vod ->
-                    vod.toSearchResponse(channel)
-                }?.distinctBy { it.name } ?: emptyList()
-
+                val items = channel.vods?.mapNotNull { vod -> vod.toSearchResponse(channel) }?.distinctBy { it.name } ?: emptyList()
                 if (items.isEmpty()) return@mapNotNull null
-
-                HomePageList(
-                    name = channel.title ?: "Channel ${channel.id}",
-                    list = items,
-                    isHorizontalImages = true
-                )
+                HomePageList(name = channel.title ?: "Channel ${channel.id}", list = items, isHorizontalImages = true)
             }
             return newHomePageResponse(homeLists, hasNext = false)
         }
 
-        // Pagination untuk tab channel spesifik
-        val requestedChannelId = request.data?.removePrefix("ch:")?.toIntOrNull()
-            ?: return newHomePageResponse(emptyList(), hasNext = false)
-
+        val requestedChannelId = request.data?.removePrefix("ch:")?.toIntOrNull() ?: return newHomePageResponse(emptyList(), hasNext = false)
         val pagedUrl = "$apiBase/channel-vod?channelId=$requestedChannelId&platform=WEB&pageSize=$PAGE_SIZE&pageNo=$page"
         val pagedRes = app.get(pagedUrl, headers = getHeaders()).parsedSafe<ApiResponse>()
         val targetChannel = pagedRes?.data?.firstOrNull() ?: return newHomePageResponse(emptyList(), hasNext = false)
 
-        val items = targetChannel.vods?.mapNotNull { vod ->
-            vod.toSearchResponse(targetChannel)
-        }?.distinctBy { it.name } ?: emptyList()
-
+        val items = targetChannel.vods?.mapNotNull { vod -> vod.toSearchResponse(targetChannel) }?.distinctBy { it.name } ?: emptyList()
         val totalCount = pagedRes.page?.totalCount ?: 0
-        val hasNext = if (totalCount > 0) {
-            (page * PAGE_SIZE) < totalCount
-        } else {
-            items.size == PAGE_SIZE
-        }
+        val hasNext = if (totalCount > 0) (page * PAGE_SIZE) < totalCount else items.size == PAGE_SIZE
 
         return newHomePageResponse(
-            list = HomePageList(
-                name = targetChannel.title ?: request.name,
-                list = items,
-                isHorizontalImages = true
-            ),
+            list = HomePageList(name = targetChannel.title ?: request.name, list = items, isHorizontalImages = true),
             hasNext = hasNext
         )
     }
 
     // --- SEARCH ---
     override suspend fun search(query: String): List<SearchResponse> {
-        val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
-            .parsedSafe<ApiResponse>() ?: return emptyList()
-
+        val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders()).parsedSafe<ApiResponse>() ?: return emptyList()
         val results = mutableListOf<SearchResponse>()
         res.data?.forEach { channel ->
             channel.vods?.forEach { vod ->
-                val matchTitle = vod.title?.contains(query, ignoreCase = true) == true
-                val matchSeries = vod.seriesTitle?.contains(query, ignoreCase = true) == true
-                val matchDesc = vod.description?.contains(query, ignoreCase = true) == true
-
-                if (matchTitle || matchSeries || matchDesc) {
+                if (vod.title?.contains(query, true) == true || vod.seriesTitle?.contains(query, true) == true || vod.description?.contains(query, true) == true) {
                     vod.toSearchResponse(channel)?.let { results.add(it) }
                 }
             }
@@ -221,25 +181,18 @@ class RakutenChannelProvider : MainAPI() {
         return results
     }
 
-    // --- DETAIL PAGE (SERIES VS SINGLE/MOVIE) ---
+    // --- DETAIL PAGE ---
     override suspend fun load(url: String): LoadResponse {
         val payload = parseJson<LoadPayload>(url)
         val vod = payload.vod
         val isSeries = vod.seriesId != null
-
-        val displayTitle = if (!vod.seriesTitle.isNullOrBlank()) {
-            vod.seriesTitle
-        } else {
-            vod.title ?: "Untitled"
-        }
-
+        val displayTitle = if (!vod.seriesTitle.isNullOrBlank()) vod.seriesTitle else vod.title ?: "Untitled"
         val year = vod.vodStart?.take(4)?.toIntOrNull()
         val tags = listOfNotNull(vod.genreName, payload.channelTitle)
 
         if (isSeries) {
             val channelId = vod.channelId ?: 0
             val seasonId = vod.seasonId ?: 0
-
             val seriesUrl = "$apiBase/vods?channelId=$channelId&seasonId=$seasonId&platform=WEB"
             val seriesRes = app.get(seriesUrl, headers = getHeaders()).parsedSafe<ApiResponse>()
             val channelObj = seriesRes?.data?.firstOrNull()
@@ -247,12 +200,7 @@ class RakutenChannelProvider : MainAPI() {
 
             val episodeList = channelObj?.vods?.mapIndexedNotNull { index, ep ->
                 if (ep.vodUrl.isNullOrBlank()) return@mapIndexedNotNull null
-
-                val epLinkData = LinkPayload(
-                    url = ep.vodUrl,
-                    widevineToken = token
-                ).toJson()
-
+                val epLinkData = LinkPayload(url = ep.vodUrl, widevineToken = token).toJson()
                 newEpisode(epLinkData) {
                     this.name = ep.title ?: "Episode ${index + 1}"
                     this.episode = index + 1
@@ -271,11 +219,7 @@ class RakutenChannelProvider : MainAPI() {
             }
         }
 
-        val movieLinkData = LinkPayload(
-            url = vod.vodUrl ?: throw ErrorLoadingException("Stream URL tidak tersedia"),
-            widevineToken = payload.widevineToken
-        ).toJson()
-
+        val movieLinkData = LinkPayload(url = vod.vodUrl ?: throw ErrorLoadingException("Stream URL tidak tersedia"), widevineToken = payload.widevineToken).toJson()
         return newMovieLoadResponse(displayTitle, url, TvType.Movie, movieLinkData) {
             this.posterUrl = vod.thumbnailUrl
             this.backgroundPosterUrl = vod.thumbnailUrl
@@ -299,26 +243,37 @@ class RakutenChannelProvider : MainAPI() {
 
         if (streamUrl.isBlank()) return false
 
+        // Jika ada token DRM, kita gunakan trik Server M3U Lokal
         if (!widevineToken.isNullOrBlank()) {
             val licenseUrl = "$EZDRM_PROXY$widevineToken"
-            Log.d(TAG, "Mencoba DRM HLS: URL=$streamUrl, License=$licenseUrl")
+            
+            // Pastikan server menyala
+            ensureProxyStarted()
 
-            callback.invoke(
-                newDrmExtractorLink(
-                    source = this.name,
-                    name = "${this.name} (DRM)",
-                    url = streamUrl,
-                    // Memaksa tipe M3U8 karena URL berakhiran .m3u8
-                    type = ExtractorLinkType.M3U8,
-                    uuid = WIDEVINE_UUID
-                ) {
-                    this.referer = "$mainUrl/"
-                    this.headers = getHeaders() 
-                    this.licenseUrl = licenseUrl
-                }
-            )
+            if (proxyPort != -1) {
+                // Buat URL lokal yang mengarah ke server kita
+                val encodedStream = URLEncoder.encode(streamUrl, "UTF-8")
+                val encodedLicense = URLEncoder.encode(licenseUrl, "UTF-8")
+                val localPlaylistUrl = "http://127.0.0.1:$proxyPort/playlist.m3u?stream=$encodedStream&license=$encodedLicense"
+
+                Log.d(TAG, "Mengirim ke player via Local M3U Server: $localPlaylistUrl")
+
+                callback.invoke(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "${this.name} (DRM M3U)",
+                        url = localPlaylistUrl,
+                        type = ExtractorLinkType.M3U8 // Anggap saja M3U8 agar CS membukanya
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.headers = getHeaders()
+                    }
+                )
+            } else {
+                Log.e(TAG, "Gagal menjalankan server lokal.")
+            }
         } else {
-            // Fallback untuk konten non-DRM
+            // Fallback tanpa DRM
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
@@ -333,5 +288,84 @@ class RakutenChannelProvider : MainAPI() {
         }
 
         return true
+    }
+
+    // ============================================================
+    // SERVER M3U LOKAL (TRIK UNTUK KODI / OTT NAVIGATOR)
+    // ============================================================
+    private fun ensureProxyStarted() {
+        synchronized(this) {
+            if (proxyServer != null) return
+
+            try {
+                val server = ServerSocket()
+                server.reuseAddress = true
+                server.bind(InetSocketAddress("127.0.0.1", 0))
+                proxyPort = server.localPort
+                proxyServer = server
+                Log.i(TAG, "[PROXY] Server M3U berjalan di port $proxyPort")
+
+                thread {
+                    while (proxyServer != null) {
+                        try {
+                            val client = proxyServer?.accept() ?: break
+                            thread {
+                                client.use { sock ->
+                                    try {
+                                        val input = sock.getInputStream().bufferedReader()
+                                        val requestLine = input.readLine() ?: return@use
+                                        val path = requestLine.split(" ").getOrElse(1) { "/" }
+                                        val output = BufferedOutputStream(sock.getOutputStream())
+
+                                        // Baca header request sampai habis
+                                        var line = input.readLine()
+                                        while (line != null && line.isNotEmpty()) line = input.readLine()
+
+                                        if (path.startsWith("/playlist.m3u")) {
+                                            val streamUrl = extractQueryParam(path, "stream")
+                                            val licenseUrl = extractQueryParam(path, "license")
+
+                                            // Format KODIPROP untuk Widevine HLS (Standar Kodi/OTT Navigator)
+                                            // Format: license_url|headers|R{SSM}|
+                                            val headerStr = "Origin=https://channel.rakuten.co.jp&Referer=https://channel.rakuten.co.jp/"
+                                            val kodiPropLicense = "$licenseUrl|$headerStr|R{SSM}|"
+
+                                            val m3uContent = """
+                                                #EXTM3U
+                                                #KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha
+                                                #KODIPROP:inputstream.adaptive.license_key=$kodiPropLicense
+                                                #EXTINF:-1,Rakuten DRM Stream
+                                                $streamUrl
+                                            """.trimIndent()
+
+                                            val bytes = m3uContent.toByteArray()
+                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+                                            output.write(bytes)
+                                            output.flush()
+                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U ke player.")
+                                        } else {
+                                            output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
+                                            output.flush()
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "[PROXY] Error: ${e.message}")
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            break
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Gagal start server: ${e.message}")
+            }
+        }
+    }
+
+    private fun extractQueryParam(path: String, paramName: String): String {
+        val regex = "[?&]$paramName=([^&]+)".toRegex()
+        val match = regex.find(path)
+        return if (match != null) java.net.URLDecoder.decode(match.groupValues[1], "UTF-8") else ""
     }
 }
