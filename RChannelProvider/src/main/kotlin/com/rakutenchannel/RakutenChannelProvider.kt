@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import kotlinx.coroutines.runBlocking
 import java.io.BufferedOutputStream
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.URLEncoder
@@ -190,7 +191,7 @@ class RakutenChannelProvider : MainAPI() {
         val year = vod.vodStart?.take(4)?.toIntOrNull()
         val tags = listOfNotNull(vod.genreName, payload.channelTitle)
 
-        // [FITUR]: Nyalakan server lokal secara otomatis saat mendeteksi konten DRM
+        // Nyalakan server lokal secara otomatis saat mendeteksi konten DRM
         if (!payload.widevineToken.isNullOrBlank()) {
             ensureProxyStarted()
         }
@@ -289,7 +290,7 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // ============================================================
-    // SERVER M3U LOKAL (MURNI & BERSIH)
+    // SERVER M3U LOKAL (TEMP FILE & EXTINF FIX)
     // ============================================================
     private fun ensureProxyStarted() {
         synchronized(this) {
@@ -322,21 +323,31 @@ class RakutenChannelProvider : MainAPI() {
                                             val streamUrl = extractQueryParam(path, "stream")
                                             val licenseUrl = extractQueryParam(path, "license")
 
-                                            // M3U DIBUAT SANGAT SEDERHANA DAN MENGGUNAKAN \r\n (CRLF)
+                                            // [PERBAIKAN 1]: Ganti -1 menjadi 0 agar regex player tidak crash
+                                            // [PERBAIKAN 2]: Gunakan \r\n (CRLF) yang ketat
                                             val m3uContent = 
                                                 "#EXTM3U\r\n" +
                                                 "#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\r\n" +
                                                 "#KODIPROP:inputstream.adaptive.license_key=$licenseUrl\r\n" +
-                                                "#EXTINF:-1,Rakuten DRM\r\n" +
+                                                "#EXTINF:0, Rakuten DRM\r\n" +
                                                 "$streamUrl\r\n"
 
-                                            val bytes = m3uContent.toByteArray(Charsets.UTF_8)
+                                            // [PERBAIKAN 3]: Tulis ke file temp (sesuai saran Anda)
+                                            val tempFile = File.createTempFile("rakuten", ".m3u")
+                                            tempFile.writeText(m3uContent, Charsets.UTF_8)
                                             
-                                            // Content-Type disesuaikan untuk IPTV Player
-                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+                                            val bytes = tempFile.readBytes()
+                                            val fileSize = tempFile.length()
+
+                                            // Kirim Header HTTP yang sangat standar
+                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl; charset=utf-8\r\nContent-Length: $fileSize\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
                                             output.write(bytes)
                                             output.flush()
-                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U (CRLF Bersih) ke player.")
+                                            
+                                            // Hapus temp file setelah dikirim
+                                            tempFile.delete()
+
+                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U dari Temp File.")
                                         } else {
                                             output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
                                             output.flush()
