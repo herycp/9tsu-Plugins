@@ -190,7 +190,7 @@ class RakutenChannelProvider : MainAPI() {
         val year = vod.vodStart?.take(4)?.toIntOrNull()
         val tags = listOfNotNull(vod.genreName, payload.channelTitle)
 
-        // Nyalakan server lokal secara otomatis saat mendeteksi konten DRM
+        // [FITUR]: Nyalakan server lokal secara otomatis saat mendeteksi konten DRM
         if (!payload.widevineToken.isNullOrBlank()) {
             ensureProxyStarted()
         }
@@ -289,7 +289,7 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // ============================================================
-    // SERVER M3U LOKAL (DIRECT SOCKET & EXTINF FIX)
+    // SERVER M3U LOKAL (MURNI & BERSIH)
     // ============================================================
     private fun ensureProxyStarted() {
         synchronized(this) {
@@ -322,21 +322,21 @@ class RakutenChannelProvider : MainAPI() {
                                             val streamUrl = extractQueryParam(path, "stream")
                                             val licenseUrl = extractQueryParam(path, "license")
 
-                                            // FORMAT M3U FINAL (EXTINF:0 dan CRLF \r\n)
+                                            // M3U DIBUAT SANGAT SEDERHANA DAN MENGGUNAKAN \r\n (CRLF)
                                             val m3uContent = 
                                                 "#EXTM3U\r\n" +
                                                 "#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\r\n" +
                                                 "#KODIPROP:inputstream.adaptive.license_key=$licenseUrl\r\n" +
-                                                "#EXTINF:0, Rakuten DRM\r\n" +
+                                                "#EXTINF:0,Rakuten DRM\r\n" +
                                                 "$streamUrl\r\n"
 
                                             val bytes = m3uContent.toByteArray(Charsets.UTF_8)
                                             
-                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+                                            // Content-Type disesuaikan untuk IPTV Player
+                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
                                             output.write(bytes)
                                             output.flush()
-                                            
-                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U (EXTINF:0) ke player.")
+                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U (CRLF Bersih) ke player.")
                                         } else {
                                             output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
                                             output.flush()
@@ -358,7 +358,6 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     private fun extractQueryParam(path: String, paramName: String): String {
-        // Regex diperbaiki untuk menangani URL yang berisi banyak parameter &
         val regex = "[?&]$paramName=([^&]+)".toRegex()
         val match = regex.find(path)
         return if (match != null) java.net.URLDecoder.decode(match.groupValues[1], "UTF-8") else ""
