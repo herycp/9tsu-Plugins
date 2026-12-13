@@ -8,7 +8,6 @@ import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import kotlinx.coroutines.runBlocking
 import java.io.BufferedOutputStream
-import java.io.File
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.URLEncoder
@@ -290,7 +289,7 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // ============================================================
-    // SERVER M3U LOKAL (TEMP FILE & EXTINF FIX)
+    // SERVER M3U LOKAL (DIRECT SOCKET & EXTINF FIX)
     // ============================================================
     private fun ensureProxyStarted() {
         synchronized(this) {
@@ -323,8 +322,7 @@ class RakutenChannelProvider : MainAPI() {
                                             val streamUrl = extractQueryParam(path, "stream")
                                             val licenseUrl = extractQueryParam(path, "license")
 
-                                            // [PERBAIKAN 1]: Ganti -1 menjadi 0 agar regex player tidak crash
-                                            // [PERBAIKAN 2]: Gunakan \r\n (CRLF) yang ketat
+                                            // FORMAT M3U FINAL (EXTINF:0 dan CRLF \r\n)
                                             val m3uContent = 
                                                 "#EXTM3U\r\n" +
                                                 "#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\r\n" +
@@ -332,22 +330,13 @@ class RakutenChannelProvider : MainAPI() {
                                                 "#EXTINF:0, Rakuten DRM\r\n" +
                                                 "$streamUrl\r\n"
 
-                                            // [PERBAIKAN 3]: Tulis ke file temp (sesuai saran Anda)
-                                            val tempFile = File.createTempFile("rakuten", ".m3u")
-                                            tempFile.writeText(m3uContent, Charsets.UTF_8)
+                                            val bytes = m3uContent.toByteArray(Charsets.UTF_8)
                                             
-                                            val bytes = tempFile.readBytes()
-                                            val fileSize = tempFile.length()
-
-                                            // Kirim Header HTTP yang sangat standar
-                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl; charset=utf-8\r\nContent-Length: $fileSize\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
                                             output.write(bytes)
                                             output.flush()
                                             
-                                            // Hapus temp file setelah dikirim
-                                            tempFile.delete()
-
-                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U dari Temp File.")
+                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U (EXTINF:0) ke player.")
                                         } else {
                                             output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
                                             output.flush()
@@ -369,6 +358,7 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     private fun extractQueryParam(path: String, paramName: String): String {
+        // Regex diperbaiki untuk menangani URL yang berisi banyak parameter &
         val regex = "[?&]$paramName=([^&]+)".toRegex()
         val match = regex.find(path)
         return if (match != null) java.net.URLDecoder.decode(match.groupValues[1], "UTF-8") else ""
