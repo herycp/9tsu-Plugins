@@ -10,9 +10,12 @@ import kotlinx.coroutines.runBlocking
 import java.io.BufferedOutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.UUID
-import kotlin.concurrent.thread
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class RakutenChannelProvider : MainAPI() {
     override var mainUrl = "https://channel.rakuten.co.jp"
@@ -32,6 +35,7 @@ class RakutenChannelProvider : MainAPI() {
     // --- VARIABEL UNTUK SERVER LOKAL ---
     private var proxyServer: ServerSocket? = null
     private var proxyPort: Int = -1
+    private var clientExecutor: ExecutorService? = null
 
     companion object {
         private val WIDEVINE_UUID = UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
@@ -132,9 +136,13 @@ class RakutenChannelProvider : MainAPI() {
         ).toJson()
 
         return if (isSeries) {
-            newTvSeriesSearchResponse(displayTitle, payload, TvType.TvSeries) { this.posterUrl = thumbnailUrl ?: channel.thumbnailUrl }
+            newTvSeriesSearchResponse(displayTitle, payload, TvType.TvSeries) {
+                this.posterUrl = thumbnailUrl ?: channel.thumbnailUrl
+            }
         } else {
-            newMovieSearchResponse(displayTitle, payload, TvType.Movie) { this.posterUrl = thumbnailUrl ?: channel.thumbnailUrl }
+            newMovieSearchResponse(displayTitle, payload, TvType.Movie) {
+                this.posterUrl = thumbnailUrl ?: channel.thumbnailUrl
+            }
         }
     }
 
@@ -142,38 +150,56 @@ class RakutenChannelProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (request.name.isNullOrBlank()) {
             if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
-            val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders()).parsedSafe<ApiResponse>() ?: return newHomePageResponse(emptyList(), hasNext = false)
+            val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
+                .parsedSafe<ApiResponse>() ?: return newHomePageResponse(emptyList(), hasNext = false)
             val allChannels = res.data ?: emptyList()
             val homeLists = allChannels.mapNotNull { channel ->
-                val items = channel.vods?.mapNotNull { vod -> vod.toSearchResponse(channel) }?.distinctBy { it.name } ?: emptyList()
+                val items = channel.vods?.mapNotNull { vod -> vod.toSearchResponse(channel) }
+                    ?.distinctBy { it.name } ?: emptyList()
                 if (items.isEmpty()) return@mapNotNull null
-                HomePageList(name = channel.title ?: "Channel ${channel.id}", list = items, isHorizontalImages = true)
+                HomePageList(
+                    name = channel.title ?: "Channel ${channel.id}",
+                    list = items,
+                    isHorizontalImages = true
+                )
             }
             return newHomePageResponse(homeLists, hasNext = false)
         }
 
-        val requestedChannelId = request.data?.removePrefix("ch:")?.toIntOrNull() ?: return newHomePageResponse(emptyList(), hasNext = false)
+        val requestedChannelId = request.data?.removePrefix("ch:")?.toIntOrNull()
+            ?: return newHomePageResponse(emptyList(), hasNext = false)
         val pagedUrl = "$apiBase/channel-vod?channelId=$requestedChannelId&platform=WEB&pageSize=$PAGE_SIZE&pageNo=$page"
         val pagedRes = app.get(pagedUrl, headers = getHeaders()).parsedSafe<ApiResponse>()
-        val targetChannel = pagedRes?.data?.firstOrNull() ?: return newHomePageResponse(emptyList(), hasNext = false)
+        val targetChannel = pagedRes?.data?.firstOrNull()
+            ?: return newHomePageResponse(emptyList(), hasNext = false)
 
-        val items = targetChannel.vods?.mapNotNull { vod -> vod.toSearchResponse(targetChannel) }?.distinctBy { it.name } ?: emptyList()
+        val items = targetChannel.vods?.mapNotNull { vod -> vod.toSearchResponse(targetChannel) }
+            ?.distinctBy { it.name } ?: emptyList()
         val totalCount = pagedRes.page?.totalCount ?: 0
         val hasNext = if (totalCount > 0) (page * PAGE_SIZE) < totalCount else items.size == PAGE_SIZE
 
         return newHomePageResponse(
-            list = HomePageList(name = targetChannel.title ?: request.name, list = items, isHorizontalImages = true),
+            list = HomePageList(
+                name = targetChannel.title ?: request.name,
+                list = items,
+                isHorizontalImages = true
+            ),
             hasNext = hasNext
         )
     }
 
     // --- SEARCH ---
     override suspend fun search(query: String): List<SearchResponse> {
-        val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders()).parsedSafe<ApiResponse>() ?: return emptyList()
+        val res = app.get("$apiBase/vods?platform=WEB", headers = getHeaders())
+            .parsedSafe<ApiResponse>() ?: return emptyList()
         val results = mutableListOf<SearchResponse>()
         res.data?.forEach { channel ->
             channel.vods?.forEach { vod ->
-                if (vod.title?.contains(query, true) == true || vod.seriesTitle?.contains(query, true) == true || vod.description?.contains(query, true) == true) {
+                if (
+                    vod.title?.contains(query, true) == true ||
+                    vod.seriesTitle?.contains(query, true) == true ||
+                    vod.description?.contains(query, true) == true
+                ) {
                     vod.toSearchResponse(channel)?.let { results.add(it) }
                 }
             }
@@ -190,7 +216,6 @@ class RakutenChannelProvider : MainAPI() {
         val year = vod.vodStart?.take(4)?.toIntOrNull()
         val tags = listOfNotNull(vod.genreName, payload.channelTitle)
 
-        // [FITUR]: Nyalakan server lokal secara otomatis saat mendeteksi konten DRM
         if (!payload.widevineToken.isNullOrBlank()) {
             ensureProxyStarted()
         }
@@ -224,7 +249,11 @@ class RakutenChannelProvider : MainAPI() {
             }
         }
 
-        val movieLinkData = LinkPayload(url = vod.vodUrl ?: throw ErrorLoadingException("Stream URL tidak tersedia"), widevineToken = payload.widevineToken).toJson()
+        val movieLinkData = LinkPayload(
+            url = vod.vodUrl ?: throw ErrorLoadingException("Stream URL tidak tersedia"),
+            widevineToken = payload.widevineToken
+        ).toJson()
+
         return newMovieLoadResponse(displayTitle, url, TvType.Movie, movieLinkData) {
             this.posterUrl = vod.thumbnailUrl
             this.backgroundPosterUrl = vod.thumbnailUrl
@@ -235,7 +264,7 @@ class RakutenChannelProvider : MainAPI() {
         }
     }
 
-    // --- PLAYBACK & WIDEVINE DRM ---
+    // --- PLAYBACK ---
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -252,114 +281,145 @@ class RakutenChannelProvider : MainAPI() {
             val licenseUrl = "$EZDRM_PROXY$widevineToken"
             ensureProxyStarted()
 
-            if (proxyPort != -1) {
-                val encodedStream = URLEncoder.encode(streamUrl, "UTF-8")
-                val encodedLicense = URLEncoder.encode(licenseUrl, "UTF-8")
-                val localPlaylistUrl = "http://127.0.0.1:$proxyPort/playlist.m3u?stream=$encodedStream&license=$encodedLicense"
-
-                Log.d(TAG, "Mengirim ke player via Local M3U Server: $localPlaylistUrl")
-
-                callback.invoke(
-                    newExtractorLink(
-                        source = this.name,
-                        name = "${this.name} (DRM M3U)",
-                        url = localPlaylistUrl,
-                        type = ExtractorLinkType.M3U8 
-                    ) {
-                        this.referer = "$mainUrl/"
-                        this.headers = getHeaders()
-                    }
-                )
+            if (proxyPort <= 0) {
+                Log.e(TAG, "Port proxy lokal tidak aktif")
+                return false
             }
-        } else {
+
+            val encodedStream = URLEncoder.encode(streamUrl, "UTF-8")
+            val encodedLicense = URLEncoder.encode(licenseUrl, "UTF-8")
+            val localPlaylistUrl =
+                "http://127.0.0.1:$proxyPort/playlist.m3u?stream=$encodedStream&license=$encodedLicense"
+
+            Log.d(TAG, "Mengirim ke player via Local M3U Server: $localPlaylistUrl")
+
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = this.name,
-                    url = streamUrl,
+                    name = "${this.name} (External M3U)",
+                    url = localPlaylistUrl,
                     type = ExtractorLinkType.M3U8
                 ) {
                     this.referer = "$mainUrl/"
                     this.headers = getHeaders()
                 }
             )
+            return true
         }
 
+        callback.invoke(
+            newExtractorLink(
+                source = this.name,
+                name = this.name,
+                url = streamUrl,
+                type = ExtractorLinkType.M3U8
+            ) {
+                this.referer = "$mainUrl/"
+                this.headers = getHeaders()
+            }
+        )
         return true
     }
 
     // ============================================================
-    // SERVER M3U LOKAL (MURNI & BERSIH)
+    // SERVER M3U LOKAL
     // ============================================================
     private fun ensureProxyStarted() {
         synchronized(this) {
-            if (proxyServer != null) return
+            if (proxyServer?.isClosed == false && proxyPort > 0) return
 
             try {
-                val server = ServerSocket()
-                server.reuseAddress = true
-                server.bind(InetSocketAddress("127.0.0.1", 0))
+                val executor = Executors.newCachedThreadPool()
+                val server = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress("127.0.0.1", 0))
+                }
                 proxyPort = server.localPort
                 proxyServer = server
+                clientExecutor = executor
                 Log.i(TAG, "[PROXY] Server M3U berjalan di port $proxyPort")
 
-                thread {
-                    while (proxyServer != null) {
+                executor.execute {
+                    while (!server.isClosed) {
                         try {
-                            val client = proxyServer?.accept() ?: break
-                            thread {
-                                client.use { sock ->
-                                    try {
-                                        val input = sock.getInputStream().bufferedReader()
-                                        val requestLine = input.readLine() ?: return@use
-                                        val path = requestLine.split(" ").getOrElse(1) { "/" }
-                                        val output = BufferedOutputStream(sock.getOutputStream())
-
-                                        var line = input.readLine()
-                                        while (line != null && line.isNotEmpty()) line = input.readLine()
-
-                                        if (path.startsWith("/playlist.m3u")) {
-                                            val streamUrl = extractQueryParam(path, "stream")
-                                            val licenseUrl = extractQueryParam(path, "license")
-
-                                            // M3U DIBUAT SANGAT SEDERHANA DAN MENGGUNAKAN \r\n (CRLF)
-                                            val m3uContent = 
-                                                "#EXTM3U\r\n" +
-                                                "#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\r\n" +
-                                                "#KODIPROP:inputstream.adaptive.license_key=$licenseUrl\r\n" +
-                                                "#EXTINF:0,Rakuten DRM\r\n" +
-                                                "$streamUrl\r\n"
-
-                                            val bytes = m3uContent.toByteArray(Charsets.UTF_8)
-                                            
-                                            // Content-Type disesuaikan untuk IPTV Player
-                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
-                                            output.write(bytes)
-                                            output.flush()
-                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U (CRLF Bersih) ke player.")
-                                        } else {
-                                            output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
-                                            output.flush()
-                                        }
-                                    } catch (e: Exception) {
-                                        Log.e(TAG, "[PROXY] Error: ${e.message}")
-                                    }
-                                }
+                            val client = server.accept()
+                            executor.execute {
+                                handleClient(client)
                             }
                         } catch (e: Exception) {
+                            if (!server.isClosed) {
+                                Log.e(TAG, "[PROXY] Accept error: ${e.message}")
+                            }
                             break
                         }
                     }
                 }
             } catch (e: Exception) {
+                proxyPort = -1
                 Log.e(TAG, "Gagal start server: ${e.message}")
+            }
+        }
+    }
+
+    private fun handleClient(client: Socket) {
+        client.use { sock ->
+            try {
+                val input = sock.getInputStream().bufferedReader()
+                val requestLine = input.readLine() ?: return
+                val parts = requestLine.split(" ")
+                val method = parts.getOrElse(0) { "GET" }.uppercase()
+                val path = parts.getOrElse(1) { "/" }
+                val output = BufferedOutputStream(sock.getOutputStream())
+
+                var headerLine = input.readLine()
+                while (headerLine != null && headerLine.isNotEmpty()) {
+                    headerLine = input.readLine()
+                }
+
+                if (path.startsWith("/playlist.m3u")) {
+                    val streamUrl = extractQueryParam(path, "stream")
+                    val licenseUrl = extractQueryParam(path, "license")
+
+                    val m3uContent = buildString {
+                        append("#EXTM3U\r\n")
+                        append("#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\r\n")
+                        append("#KODIPROP:inputstream.adaptive.license_key=$licenseUrl\r\n")
+                        append("#EXTINF:0,Rakuten DRM\r\n")
+                        append("$streamUrl\r\n")
+                    }
+
+                    val bytes = m3uContent.toByteArray(Charsets.UTF_8)
+                    val responseHeaders =
+                        "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n" +
+                            "Content-Length: ${bytes.size}\r\n" +
+                            "Connection: close\r\n" +
+                            "Access-Control-Allow-Origin: *\r\n\r\n"
+
+                    output.write(responseHeaders.toByteArray(Charsets.UTF_8))
+                    if (method != "HEAD") {
+                        output.write(bytes)
+                    }
+                    output.flush()
+                    Log.d(TAG, "[PROXY] Berhasil melayani $method /playlist.m3u")
+                } else {
+                    val notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+                    output.write(notFound.toByteArray(Charsets.UTF_8))
+                    output.flush()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "[PROXY] Client error: ${e.message}")
             }
         }
     }
 
     private fun extractQueryParam(path: String, paramName: String): String {
         val regex = "[?&]$paramName=([^&]+)".toRegex()
-        val match = regex.find(path)
-        return if (match != null) java.net.URLDecoder.decode(match.groupValues[1], "UTF-8") else ""
+        val match = regex.find(path) ?: return ""
+        return try {
+            URLDecoder.decode(match.groupValues[1], "UTF-8")
+        } catch (_: Exception) {
+            match.groupValues[1]
+        }
     }
 }
