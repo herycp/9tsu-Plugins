@@ -190,6 +190,11 @@ class RakutenChannelProvider : MainAPI() {
         val year = vod.vodStart?.take(4)?.toIntOrNull()
         val tags = listOfNotNull(vod.genreName, payload.channelTitle)
 
+        // [FITUR]: Nyalakan server lokal secara otomatis saat mendeteksi konten DRM
+        if (!payload.widevineToken.isNullOrBlank()) {
+            ensureProxyStarted()
+        }
+
         if (isSeries) {
             val channelId = vod.channelId ?: 0
             val seasonId = vod.seasonId ?: 0
@@ -245,7 +250,6 @@ class RakutenChannelProvider : MainAPI() {
 
         if (!widevineToken.isNullOrBlank()) {
             val licenseUrl = "$EZDRM_PROXY$widevineToken"
-            
             ensureProxyStarted()
 
             if (proxyPort != -1) {
@@ -260,14 +264,12 @@ class RakutenChannelProvider : MainAPI() {
                         source = this.name,
                         name = "${this.name} (DRM M3U)",
                         url = localPlaylistUrl,
-                        type = ExtractorLinkType.M3U8
+                        type = ExtractorLinkType.M3U8 
                     ) {
                         this.referer = "$mainUrl/"
                         this.headers = getHeaders()
                     }
                 )
-            } else {
-                Log.e(TAG, "Gagal menjalankan server lokal.")
             }
         } else {
             callback.invoke(
@@ -287,7 +289,7 @@ class RakutenChannelProvider : MainAPI() {
     }
 
     // ============================================================
-    // SERVER M3U LOKAL (TANPA HEADER DI KODIPROP)
+    // SERVER M3U LOKAL (MURNI & BERSIH)
     // ============================================================
     private fun ensureProxyStarted() {
         synchronized(this) {
@@ -320,23 +322,21 @@ class RakutenChannelProvider : MainAPI() {
                                             val streamUrl = extractQueryParam(path, "stream")
                                             val licenseUrl = extractQueryParam(path, "license")
 
-                                            // PERUBAHAN ADA DI SINI: 
-                                            // Hanya menyisakan URL lisensi dan R{SSM} tanpa header Origin/Referer
-                                            val kodiPropLicense = "$licenseUrl|R{SSM}|"
+                                            // M3U DIBUAT SANGAT SEDERHANA DAN MENGGUNAKAN \r\n (CRLF)
+                                            val m3uContent = 
+                                                "#EXTM3U\r\n" +
+                                                "#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\r\n" +
+                                                "#KODIPROP:inputstream.adaptive.license_key=$licenseUrl\r\n" +
+                                                "#EXTINF:-1,Rakuten DRM\r\n" +
+                                                "$streamUrl\r\n"
 
-                                            val m3uContent = """
-                                                #EXTM3U
-                                                #KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha
-                                                #KODIPROP:inputstream.adaptive.license_key=$kodiPropLicense
-                                                #EXTINF:-1,Rakuten DRM Stream
-                                                $streamUrl
-                                            """.trimIndent()
-
-                                            val bytes = m3uContent.toByteArray()
-                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+                                            val bytes = m3uContent.toByteArray(Charsets.UTF_8)
+                                            
+                                            // Content-Type disesuaikan untuk IPTV Player
+                                            output.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
                                             output.write(bytes)
                                             output.flush()
-                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U (No Header) ke player.")
+                                            Log.d(TAG, "[PROXY] Berhasil mengirim playlist M3U (CRLF Bersih) ke player.")
                                         } else {
                                             output.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray())
                                             output.flush()
