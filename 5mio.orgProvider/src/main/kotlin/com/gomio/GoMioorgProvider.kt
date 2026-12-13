@@ -253,15 +253,15 @@ class FiveMioProvider : MainAPI() {
                 }
 
                 when {
-                    src.contains("pelzunoq.xyz") -> {
-                        val idMatch = Regex("""pelzunoq\.xyz/embed/([^?]+)""").find(src)
+                    src.contains("wixoranu.xyz") -> {
+                        val idMatch = Regex("""wixoranu\.xyz/embed/([^?]+)""").find(src)
                         val videoId = idMatch?.groupValues?.get(1)
                         if (videoId != null) {
                             try {
                                 val apiUrl = "https://obnoxious-elysia-herycp-161a17d4.koyeb.app/api/playlist?id=$videoId"
                                 callback.invoke(
                                     newExtractorLink(
-                                        name = "pelzunoq",
+                                        name = "wixoranu",
                                         source = this.name,
                                         url = apiUrl,
                                         type = ExtractorLinkType.M3U8
