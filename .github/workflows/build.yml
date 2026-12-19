@@ -6,6 +6,12 @@ concurrency:
 
 on:
   workflow_dispatch:
+    inputs:
+      build_all:
+        description: "Build ulang semua extension (full rebuild)"
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - master
@@ -24,39 +30,218 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: "src"
+          fetch-depth: 0
 
       - name: Checkout Builds Branch
         uses: actions/checkout@v4
         with:
           ref: "builds"
           path: "builds"
+          fetch-depth: 1
 
-      - name: Clean old builds
-        run: rm $GITHUB_WORKSPACE/builds/*.cs3 || true
+      - name: Detect Changed Modules
+        id: detect
+        env:
+          INPUT_BUILD_ALL: ${{ inputs.build_all }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/src"
+
+          HEAD_SHA=$(git rev-parse HEAD)
+          BUILD_ALL=false
+
+          if [[ "$INPUT_BUILD_ALL" == "true" ]] || [[ ! -f "$GITHUB_WORKSPACE/builds/plugins.json" ]]; then
+            BUILD_ALL=true
+          fi
+
+          BASE_SHA=""
+          if [[ "$BUILD_ALL" == "false" ]]; then
+            LAST_MSG=$(git -C "$GITHUB_WORKSPACE/builds" log -1 --pretty=%s 2>/dev/null || true)
+            CANDIDATE=$(echo "$LAST_MSG" | sed -nE 's/^Build ([0-9a-f]{40})$/\1/p')
+            if [[ -n "$CANDIDATE" ]] && git cat-file -e "${CANDIDATE}^{commit}" 2>/dev/null; then
+              BASE_SHA="$CANDIDATE"
+            elif [[ -n "$EVENT_BEFORE" && "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              BASE_SHA="$EVENT_BEFORE"
+            else
+              echo "Tidak menemukan commit referensi build sebelumnya -> full rebuild"
+              BUILD_ALL=true
+            fi
+          fi
+
+          MODULES=""
+          SHOULD_BUILD=false
+
+          if [[ "$BUILD_ALL" == "true" ]]; then
+            SHOULD_BUILD=true
+            echo "Mode: FULL REBUILD"
+          elif [[ "$BASE_SHA" == "$HEAD_SHA" ]]; then
+            echo "Commit $HEAD_SHA sudah pernah di-build. Skip."
+          else
+            echo "Membandingkan perubahan: $BASE_SHA .. $HEAD_SHA"
+            declare -A MODULES_SET=()
+
+            while IFS= read -r file; do
+              [[ -z "$file" ]] && continue
+              # Jika konfigurasi root / Gradle / workflow berubah, wajib full rebuild
+              if [[ "$file" == "build.gradle" || "$file" == "build.gradle.kts" || \
+                    "$file" == "settings.gradle" || "$file" == "settings.gradle.kts" || \
+                    "$file" == "gradle.properties" || "$file" == "gradlew" || \
+                    "$file" == "gradlew.bat" || "$file" == gradle/* || \
+                    "$file" == buildSrc/* || "$file" == .github/workflows/* ]]; then
+                echo "Perubahan file global terdeteksi ($file) -> full rebuild"
+                BUILD_ALL=true
+                break
+              fi
+
+              dir="${file%%/*}"
+              if [[ "$file" == */* && -d "$dir" ]] && \
+                 [[ -f "$dir/build.gradle.kts" || -f "$dir/build.gradle" ]]; then
+                MODULES_SET["$dir"]=1
+              fi
+            done < <(git -c core.quotepath=false diff --name-only "$BASE_SHA" "$HEAD_SHA")
+
+            if [[ "$BUILD_ALL" == "true" ]]; then
+              SHOULD_BUILD=true
+            elif [[ ${#MODULES_SET[@]} -gt 0 ]]; then
+              MODULES=$(printf '%s\n' "${!MODULES_SET[@]}" | sort | tr '\n' ' ' | sed 's/ *$//')
+              SHOULD_BUILD=true
+              echo "Modul berubah: $MODULES"
+            else
+              echo "Tidak ada folder modul extension yang berubah. Skip."
+            fi
+          fi
+
+          echo "build_all=$BUILD_ALL" >> "$GITHUB_OUTPUT"
+          echo "modules=$MODULES" >> "$GITHUB_OUTPUT"
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
 
       - name: Setup JDK 17
+        if: steps.detect.outputs.should_build == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: "adopt"
           java-version: 17
 
+      - name: Setup Gradle Cache
+        if: steps.detect.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('src/**/*.gradle*', 'src/**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       - name: Setup Android SDK
+        if: steps.detect.outputs.should_build == 'true'
         run: yes | sdkmanager --licenses > /dev/null || true
 
       - name: Build Plugins
+        if: steps.detect.outputs.should_build == 'true'
+        env:
+          BUILD_ALL: ${{ steps.detect.outputs.build_all }}
+          MODULES: ${{ steps.detect.outputs.modules }}
         run: |
-          cd $GITHUB_WORKSPACE/src
+          set -e
+          cd "$GITHUB_WORKSPACE/src"
           chmod +x gradlew
-          ./gradlew make makePluginsJson
-          cp **/build/*.cs3 $GITHUB_WORKSPACE/builds/ || echo "No .cs3 files found"
-          cp build/plugins.json $GITHUB_WORKSPACE/builds/ || echo "No plugins.json found"
+
+          if [[ "$BUILD_ALL" == "true" ]]; then
+            echo "Menjalankan full build semua modul..."
+            rm -f "$GITHUB_WORKSPACE/builds/"*.cs3 "$GITHUB_WORKSPACE/builds/plugins.json"
+            ./gradlew make makePluginsJson
+            find . -mindepth 3 -maxdepth 3 -path "./*/build/*.cs3" -type f -exec cp -f {} "$GITHUB_WORKSPACE/builds/" \;
+            cp -f build/plugins.json "$GITHUB_WORKSPACE/builds/" || echo "No plugins.json found"
+          else
+            echo "Menjalankan build selektif untuk: $MODULES"
+            read -r -a MOD_LIST <<< "$MODULES"
+            TASKS=()
+            for mod in "${MOD_LIST[@]}"; do
+              TASKS+=(":${mod}:make")
+            done
+            ./gradlew "${TASKS[@]}"
+
+            UPDATED_LIST="$GITHUB_WORKSPACE/updated_cs3.txt"
+            : > "$UPDATED_LIST"
+            for mod in "${MOD_LIST[@]}"; do
+              while IFS= read -r -d '' cs3; do
+                cp -f "$cs3" "$GITHUB_WORKSPACE/builds/"
+                basename "$cs3" >> "$UPDATED_LIST"
+              done < <(find "$mod/build" -maxdepth 1 -type f -name "*.cs3" -print0 2>/dev/null)
+            done
+
+            if [[ ! -s "$UPDATED_LIST" ]]; then
+              echo "Tidak ada file .cs3 baru yang dihasilkan dari modul berubah."
+              exit 0
+            fi
+
+            # Generate ulang plugins.json tanpa meng-compile ulang modul lain
+            ./gradlew makePluginsJson -x make
+
+            python3 - "$GITHUB_WORKSPACE/builds/plugins.json" "build/plugins.json" "$GITHUB_WORKSPACE/builds" "$UPDATED_LIST" <<'PY'
+          import json
+          import os
+          import sys
+          from urllib.parse import urlparse
+
+          old_path, new_path, builds_dir, updated_path = sys.argv[1:5]
+
+          def cs3_key(entry):
+              url_path = urlparse(entry.get("url", "")).path
+              base = os.path.basename(url_path)
+              if not base and entry.get("internalName"):
+                  base = f"{entry['internalName']}.cs3"
+              return base
+
+          def load_list(path):
+              if not os.path.exists(path):
+                  return []
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              return data if isinstance(data, list) else []
+
+          with open(updated_path, "r", encoding="utf-8") as f:
+              updated_names = {line.strip().lower() for line in f if line.strip()}
+
+          existing_files = {
+              name.lower(): name
+              for name in os.listdir(builds_dir)
+              if name.lower().endswith(".cs3")
+          }
+
+          merged = {}
+          for entry in load_list(old_path):
+              key = cs3_key(entry).lower()
+              if key and key in existing_files:
+                  merged[key] = entry
+
+          for entry in load_list(new_path):
+              key = cs3_key(entry).lower()
+              if key in updated_names and key in existing_files:
+                  real_path = os.path.join(builds_dir, existing_files[key])
+                  entry["fileSize"] = os.path.getsize(real_path)
+                  merged[key] = entry
+
+          result = sorted(
+              merged.values(),
+              key=lambda e: (e.get("internalName") or e.get("name") or "").lower()
+          )
+          with open(old_path, "w", encoding="utf-8") as f:
+              json.dump(result, f, indent=2, ensure_ascii=False)
+          print(f"Updated plugins.json ({len(result)} total, {len(updated_names)} diperbarui)")
+          PY
+          fi
 
       - name: Push builds
+        if: steps.detect.outputs.should_build == 'true'
         run: |
-          cd $GITHUB_WORKSPACE/builds
+          set -e
+          cd "$GITHUB_WORKSPACE/builds"
           git config --local user.email "actions@github.com"
           git config --local user.name "GitHub Actions"
-          git add .
+          git add -A
           if [[ -n $(git status -s) ]]; then
             git commit --amend -m "Build $GITHUB_SHA" || git commit -m "Build $GITHUB_SHA"
             git push --force
