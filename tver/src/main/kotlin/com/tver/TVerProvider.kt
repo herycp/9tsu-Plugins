@@ -236,11 +236,84 @@ class TVerProvider : MainAPI() {
     }
 
     // =====================================================================
-    // SEARCH (TVer tidak punya search publik -> fallback ke tag)
+    // SEARCH (callKeywordSearch + fallback ke tag jika query cocok dengan TAGS)
     // =====================================================================
     override suspend fun search(query: String): List<SearchResponse> {
-        val q = query.lowercase().trim()
-        return if (q in TAGS) fetchTagEpisodes(q) else emptyList()
+        val q = query.trim()
+        if (q.isBlank()) return emptyList()
+
+        val resp = try {
+            retryOnFailure(times = 2) {
+                getWithSession(
+                    url = "https://platform-api.tver.jp/service/api/v2/callKeywordSearch",
+                    extraParams = mapOf("keyword" to q)
+                ).parsedSafe<TagSearchResponse>()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(name, "Gagal mencari '$q': ${e.message}")
+            null
+        }
+
+        val seenSeries = mutableSetOf<String>()
+        val results = resp?.result?.contents.orEmpty().mapNotNull { item ->
+            val c = item.content ?: return@mapNotNull null
+
+            when (item.type) {
+                "series" -> {
+                    val seriesId = c.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    if (!seenSeries.add(seriesId)) return@mapNotNull null
+                    val title = c.title?.takeIf { it.isNotBlank() } ?: seriesId
+                    newTvSeriesSearchResponse(
+                        name = title,
+                        url = "$mainUrl/series/$seriesId",
+                        type = TvType.TvSeries
+                    ) {
+                        this.posterUrl = c.thumbnailUrl?.takeIf { it.isNotBlank() }
+                    }
+                }
+
+                "episode" -> {
+                    val epId = c.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val poster = buildPoster(epId, c.version?.takeIf { it.isNotBlank() } ?: "5")
+                    val seriesId = c.seriesID?.takeIf { it.isNotBlank() }
+
+                    if (seriesId != null) {
+                        if (!seenSeries.add(seriesId)) return@mapNotNull null
+                        val seriesTitle = c.seriesTitle?.takeIf { it.isNotBlank() }
+                            ?: c.title?.takeIf { it.isNotBlank() }
+                            ?: seriesId
+                        newTvSeriesSearchResponse(
+                            name = seriesTitle,
+                            url = "$mainUrl/series/$seriesId",
+                            type = TvType.TvSeries
+                        ) {
+                            this.posterUrl = poster
+                        }
+                    } else {
+                        val title = listOfNotNull(c.seriesTitle, c.title)
+                            .joinToString(" ")
+                            .ifBlank { epId }
+                        newMovieSearchResponse(
+                            name = title,
+                            url = "$mainUrl/episodes/$epId",
+                            type = TvType.Movie
+                        ) {
+                            this.posterUrl = poster
+                        }
+                    }
+                }
+
+                else -> null
+            }
+        }
+
+        return if (results.isNotEmpty() || q.lowercase() !in TAGS) {
+            results
+        } else {
+            fetchTagEpisodes(q.lowercase())
+        }
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
@@ -325,7 +398,7 @@ class TVerProvider : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // Series -> Season -> Episodes (sorting menaik + retry + log skip)
+    // Series -> Season -> Episodes (season & episode ascending + retry + log skip)
     // ---------------------------------------------------------------------
     private suspend fun loadSeries(seriesId: String, url: String): LoadResponse {
         val (seriesResp, seasonsResp) = coroutineScope {
@@ -352,6 +425,7 @@ class TVerProvider : MainAPI() {
         val seasonIds = seasonsResp?.result?.contents.orEmpty()
             .filter { it.type == "season" }
             .mapNotNull { it.content?.id?.takeIf { id -> id.isNotBlank() } }
+            .asReversed()
 
         val seenEpIds = mutableSetOf<String>()
         val episodes = mutableListOf<Episode>()
