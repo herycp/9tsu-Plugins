@@ -248,15 +248,15 @@ class NineTsuInProvider : MainAPI() {
                 }
 
                 when {
-                    src.contains("wixoranu.xyz") -> {
-                        val idMatch = Regex("""wixoranu\.xyz/embed/([^?]+)""").find(src)
+                    src.contains("kavirexo.xyz") -> {
+                        val idMatch = Regex("""kavirexo\.xyz/embed/([^?]+)""").find(src)
                         val videoId = idMatch?.groupValues?.get(1)
                         if (videoId != null) {
                             try {
                                 val apiUrl = "https://obnoxious-elysia-herycp-161a17d4.koyeb.app/api/playlist?id=$videoId"
                                 callback.invoke(
                                     newExtractorLink(
-                                        name = "wixoranu",
+                                        name = "kavirexo",
                                         source = this.name,
                                         url = apiUrl,
                                         type = ExtractorLinkType.M3U8
