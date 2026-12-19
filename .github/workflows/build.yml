@@ -50,7 +50,6 @@ jobs:
 
           HEAD_SHA=$(git rev-parse HEAD)
 
-          # Daftar folder non-ekstensi yang dikecualikan dari deteksi modul
           EXCLUDED_DIRS=(
             ".github"
             ".git"
@@ -67,9 +66,7 @@ jobs:
           is_excluded_dir() {
             local d="$1"
             for ex in "${EXCLUDED_DIRS[@]}"; do
-              if [[ "$d" == "$ex" ]]; then
-                return 0
-              fi
+              [[ "$d" == "$ex" ]] && return 0
             done
             return 1
           }
@@ -78,115 +75,102 @@ jobs:
             local d="$1"
             [[ -d "$d" ]] || return 1
             is_excluded_dir "$d" && return 1
-            [[ -f "$d/build.gradle.kts" || -f "$d/build.gradle" ]] || return 1
-            return 0
+            [[ -f "$d/build.gradle.kts" || -f "$d/build.gradle" ]]
           }
 
           list_all_modules() {
-            local mods=()
+            local d
             for d in */; do
               d="${d%/}"
-              if is_extension_module "$d"; then
-                mods+=("$d")
-              fi
-            done
-            printf '%s\n' "${mods[@]}" | sort
+              is_extension_module "$d" && echo "$d"
+            done | sort
           }
 
-          # Output: "NONE" | "EXCLUDED_ONLY" | "SINGLE" | "SOME_NOT_ALL" | "ALL"
-          classify_changes() {
-            local base_sha="$1"
-            local head_sha="$2"
-            local -a all_mods=()
-            mapfile -t all_mods < <(list_all_modules)
-            local total_mods=${#all_mods[@]}
-
-            if [[ "$total_mods" -eq 0 ]]; then
-              echo "NONE"
+          resolve_base_sha() {
+            local last_msg candidate
+            last_msg=$(git -C "$GITHUB_WORKSPACE/builds" log -1 --pretty=%s 2>/dev/null || true)
+            candidate=$(echo "$last_msg" | sed -nE 's/^Build ([0-9a-f]{40})$/\1/p')
+            if [[ -n "$candidate" ]] && git cat-file -e "${candidate}^{commit}" 2>/dev/null; then
+              echo "$candidate"
               return 0
             fi
-
-            local -A changed_set=()
-            local total_changed_files=0
-            local file top_dir
-
-            while IFS= read -r file; do
-              [[ -z "$file" ]] && continue
-              total_changed_files=$((total_changed_files + 1))
-
-              # File/folder global Gradle atau workflow -> full rebuild
-              if [[ "$file" == "build.gradle" || "$file" == "build.gradle.kts" || \
-                    "$file" == "settings.gradle" || "$file" == "settings.gradle.kts" || \
-                    "$file" == "gradle.properties" || "$file" == "gradlew" || \
-                    "$file" == "gradlew.bat" || "$file" == gradle/* || \
-                    "$file" == buildSrc/* || "$file" == .github/workflows/* ]]; then
-                echo "ALL"
-                return 0
-              fi
-
-              top_dir="${file%%/*}"
-              [[ "$file" == */* ]] || continue
-              is_excluded_dir "$top_dir" && continue
-
-              if is_extension_module "$top_dir"; then
-                changed_set["$top_dir"]=1
-              fi
-            done < <(git -c core.quotepath=false diff --name-only "$base_sha" "$head_sha")
-
-            local changed_count=${#changed_set[@]}
-            if [[ "$total_changed_files" -eq 0 ]]; then
-              echo "NONE"
-            elif [[ "$changed_count" -eq 0 ]]; then
-              echo "EXCLUDED_ONLY"
-            elif [[ "$changed_count" -eq 1 ]]; then
-              echo "SINGLE"
-            elif [[ "$changed_count" -lt "$total_mods" ]]; then
-              echo "SOME_NOT_ALL"
-            else
-              echo "ALL"
+            if [[ -n "$EVENT_BEFORE" && "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              echo "$EVENT_BEFORE"
+              return 0
             fi
+            if git rev-parse --verify "HEAD~1" >/dev/null 2>&1; then
+              git rev-parse "HEAD~1"
+              return 0
+            fi
+            echo ""
           }
 
           BUILD_MODE="NONE"
           SHOULD_BUILD="false"
           MODULES=""
 
-          if [[ "$INPUT_BUILD_ALL" == "true" ]] || [[ ! -f "$GITHUB_WORKSPACE/builds/plugins.json" ]]; then
+          if [[ "$INPUT_BUILD_ALL" == "true" ]]; then
             BUILD_MODE="ALL"
             SHOULD_BUILD="true"
           else
-            LAST_MSG=$(git -C "$GITHUB_WORKSPACE/builds" log -1 --pretty=%s 2>/dev/null || true)
-            CANDIDATE=$(echo "$LAST_MSG" | sed -nE 's/^Build ([0-9a-f]{40})$/\1/p')
-            BASE_SHA=""
-            if [[ -n "$CANDIDATE" ]] && git cat-file -e "${CANDIDATE}^{commit}" 2>/dev/null; then
-              BASE_SHA="$CANDIDATE"
-            elif [[ -n "$EVENT_BEFORE" && "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
-              BASE_SHA="$EVENT_BEFORE"
-            fi
+            BASE_SHA=$(resolve_base_sha)
+            echo "BASE_SHA=${BASE_SHA:-<none>} | HEAD_SHA=$HEAD_SHA"
 
             if [[ -z "$BASE_SHA" ]]; then
               BUILD_MODE="ALL"
               SHOULD_BUILD="true"
             elif [[ "$BASE_SHA" == "$HEAD_SHA" ]]; then
+              BUILD_MODE="NONE"
               echo "Commit $HEAD_SHA sudah pernah di-build. Skip."
             else
-              BUILD_MODE=$(classify_changes "$BASE_SHA" "$HEAD_SHA")
-              if [[ "$BUILD_MODE" == "EXCLUDED_ONLY" ]]; then
-                echo "Hanya file/folder yang dikecualikan yang berubah. Mengakhiri build."
-              elif [[ "$BUILD_MODE" == "SINGLE" || "$BUILD_MODE" == "SOME_NOT_ALL" ]]; then
-                declare -A MOD_SET=()
-                while IFS= read -r file; do
-                  [[ -z "$file" || "$file" != */* ]] && continue
+              mapfile -t ALL_MODS < <(list_all_modules)
+              TOTAL_MODS=${#ALL_MODS[@]}
+              declare -A CHANGED_MODS=()
+              TOTAL_FILES=0
+              FORCE_ALL="false"
+
+              while IFS= read -r file; do
+                [[ -z "$file" ]] && continue
+                TOTAL_FILES=$((TOTAL_FILES + 1))
+                echo "DIFF: $file"
+
+                # File/folder Gradle global (bukan .github/workflows) memicu ALL
+                case "$file" in
+                  build.gradle|build.gradle.kts|settings.gradle|settings.gradle.kts|gradle.properties|gradlew|gradlew.bat|gradle/*|buildSrc/*)
+                    FORCE_ALL="true"
+                    ;;
+                esac
+
+                if [[ "$file" == */* ]]; then
                   top_dir="${file%%/*}"
-                  is_excluded_dir "$top_dir" && continue
-                  if is_extension_module "$top_dir"; then
-                    MOD_SET["$top_dir"]=1
+                  if ! is_excluded_dir "$top_dir" && is_extension_module "$top_dir"; then
+                    CHANGED_MODS["$top_dir"]=1
                   fi
-                done < <(git -c core.quotepath=false diff --name-only "$BASE_SHA" "$HEAD_SHA")
-                MODULES=$(printf '%s\n' "${!MOD_SET[@]}" | sort | tr '\n' ' ' | sed 's/ *$//')
+                fi
+              done < <(git -c core.quotepath=false diff --name-only "$BASE_SHA" "$HEAD_SHA")
+
+              CHANGED_COUNT=${#CHANGED_MODS[@]}
+              if [[ "$FORCE_ALL" == "true" ]]; then
+                BUILD_MODE="ALL"
                 SHOULD_BUILD="true"
-              elif [[ "$BUILD_MODE" == "ALL" ]]; then
+              elif [[ "$TOTAL_FILES" -eq 0 ]]; then
+                BUILD_MODE="NONE"
+              elif [[ "$CHANGED_COUNT" -eq 0 ]]; then
+                BUILD_MODE="EXCLUDED_ONLY"
+                echo "Hanya file/folder yang dikecualikan yang berubah. Mengakhiri build."
+              elif [[ "$CHANGED_COUNT" -eq 1 ]]; then
+                BUILD_MODE="SINGLE"
                 SHOULD_BUILD="true"
+              elif [[ "$TOTAL_MODS" -gt 0 && "$CHANGED_COUNT" -lt "$TOTAL_MODS" ]]; then
+                BUILD_MODE="SOME_NOT_ALL"
+                SHOULD_BUILD="true"
+              else
+                BUILD_MODE="ALL"
+                SHOULD_BUILD="true"
+              fi
+
+              if [[ "$CHANGED_COUNT" -gt 0 ]]; then
+                MODULES=$(printf '%s\n' "${!CHANGED_MODS[@]}" | sort | tr '\n' ' ' | sed 's/ *$//')
               fi
             fi
           fi
