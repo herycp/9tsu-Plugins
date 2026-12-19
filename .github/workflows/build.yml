@@ -45,74 +45,154 @@ jobs:
           INPUT_BUILD_ALL: ${{ inputs.build_all }}
           EVENT_BEFORE: ${{ github.event.before }}
         run: |
-          set -e
+          set -euo pipefail
           cd "$GITHUB_WORKSPACE/src"
 
           HEAD_SHA=$(git rev-parse HEAD)
-          BUILD_ALL=false
 
-          if [[ "$INPUT_BUILD_ALL" == "true" ]] || [[ ! -f "$GITHUB_WORKSPACE/builds/plugins.json" ]]; then
-            BUILD_ALL=true
-          fi
+          # Daftar folder non-ekstensi yang dikecualikan dari deteksi modul
+          EXCLUDED_DIRS=(
+            ".github"
+            ".git"
+            ".gradle"
+            "gradle"
+            "buildSrc"
+            "build"
+            "docs"
+            "scripts"
+            "tests"
+            "test"
+          )
 
-          BASE_SHA=""
-          if [[ "$BUILD_ALL" == "false" ]]; then
-            LAST_MSG=$(git -C "$GITHUB_WORKSPACE/builds" log -1 --pretty=%s 2>/dev/null || true)
-            CANDIDATE=$(echo "$LAST_MSG" | sed -nE 's/^Build ([0-9a-f]{40})$/\1/p')
-            if [[ -n "$CANDIDATE" ]] && git cat-file -e "${CANDIDATE}^{commit}" 2>/dev/null; then
-              BASE_SHA="$CANDIDATE"
-            elif [[ -n "$EVENT_BEFORE" && "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
-              BASE_SHA="$EVENT_BEFORE"
-            else
-              echo "Tidak menemukan commit referensi build sebelumnya -> full rebuild"
-              BUILD_ALL=true
+          is_excluded_dir() {
+            local d="$1"
+            for ex in "${EXCLUDED_DIRS[@]}"; do
+              if [[ "$d" == "$ex" ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          is_extension_module() {
+            local d="$1"
+            [[ -d "$d" ]] || return 1
+            is_excluded_dir "$d" && return 1
+            [[ -f "$d/build.gradle.kts" || -f "$d/build.gradle" ]] || return 1
+            return 0
+          }
+
+          list_all_modules() {
+            local mods=()
+            for d in */; do
+              d="${d%/}"
+              if is_extension_module "$d"; then
+                mods+=("$d")
+              fi
+            done
+            printf '%s\n' "${mods[@]}" | sort
+          }
+
+          # Output: "NONE" | "EXCLUDED_ONLY" | "SINGLE" | "SOME_NOT_ALL" | "ALL"
+          classify_changes() {
+            local base_sha="$1"
+            local head_sha="$2"
+            local -a all_mods=()
+            mapfile -t all_mods < <(list_all_modules)
+            local total_mods=${#all_mods[@]}
+
+            if [[ "$total_mods" -eq 0 ]]; then
+              echo "NONE"
+              return 0
             fi
-          fi
 
-          MODULES=""
-          SHOULD_BUILD=false
-
-          if [[ "$BUILD_ALL" == "true" ]]; then
-            SHOULD_BUILD=true
-            echo "Mode: FULL REBUILD"
-          elif [[ "$BASE_SHA" == "$HEAD_SHA" ]]; then
-            echo "Commit $HEAD_SHA sudah pernah di-build. Skip."
-          else
-            echo "Membandingkan perubahan: $BASE_SHA .. $HEAD_SHA"
-            declare -A MODULES_SET=()
+            local -A changed_set=()
+            local total_changed_files=0
+            local file top_dir
 
             while IFS= read -r file; do
               [[ -z "$file" ]] && continue
-              # Jika konfigurasi root / Gradle / workflow berubah, wajib full rebuild
+              total_changed_files=$((total_changed_files + 1))
+
+              # File/folder global Gradle atau workflow -> full rebuild
               if [[ "$file" == "build.gradle" || "$file" == "build.gradle.kts" || \
                     "$file" == "settings.gradle" || "$file" == "settings.gradle.kts" || \
                     "$file" == "gradle.properties" || "$file" == "gradlew" || \
                     "$file" == "gradlew.bat" || "$file" == gradle/* || \
                     "$file" == buildSrc/* || "$file" == .github/workflows/* ]]; then
-                echo "Perubahan file global terdeteksi ($file) -> full rebuild"
-                BUILD_ALL=true
-                break
+                echo "ALL"
+                return 0
               fi
 
-              dir="${file%%/*}"
-              if [[ "$file" == */* && -d "$dir" ]] && \
-                 [[ -f "$dir/build.gradle.kts" || -f "$dir/build.gradle" ]]; then
-                MODULES_SET["$dir"]=1
-              fi
-            done < <(git -c core.quotepath=false diff --name-only "$BASE_SHA" "$HEAD_SHA")
+              top_dir="${file%%/*}"
+              [[ "$file" == */* ]] || continue
+              is_excluded_dir "$top_dir" && continue
 
-            if [[ "$BUILD_ALL" == "true" ]]; then
-              SHOULD_BUILD=true
-            elif [[ ${#MODULES_SET[@]} -gt 0 ]]; then
-              MODULES=$(printf '%s\n' "${!MODULES_SET[@]}" | sort | tr '\n' ' ' | sed 's/ *$//')
-              SHOULD_BUILD=true
-              echo "Modul berubah: $MODULES"
+              if is_extension_module "$top_dir"; then
+                changed_set["$top_dir"]=1
+              fi
+            done < <(git -c core.quotepath=false diff --name-only "$base_sha" "$head_sha")
+
+            local changed_count=${#changed_set[@]}
+            if [[ "$total_changed_files" -eq 0 ]]; then
+              echo "NONE"
+            elif [[ "$changed_count" -eq 0 ]]; then
+              echo "EXCLUDED_ONLY"
+            elif [[ "$changed_count" -eq 1 ]]; then
+              echo "SINGLE"
+            elif [[ "$changed_count" -lt "$total_mods" ]]; then
+              echo "SOME_NOT_ALL"
             else
-              echo "Tidak ada folder modul extension yang berubah. Skip."
+              echo "ALL"
+            fi
+          }
+
+          BUILD_MODE="NONE"
+          SHOULD_BUILD="false"
+          MODULES=""
+
+          if [[ "$INPUT_BUILD_ALL" == "true" ]] || [[ ! -f "$GITHUB_WORKSPACE/builds/plugins.json" ]]; then
+            BUILD_MODE="ALL"
+            SHOULD_BUILD="true"
+          else
+            LAST_MSG=$(git -C "$GITHUB_WORKSPACE/builds" log -1 --pretty=%s 2>/dev/null || true)
+            CANDIDATE=$(echo "$LAST_MSG" | sed -nE 's/^Build ([0-9a-f]{40})$/\1/p')
+            BASE_SHA=""
+            if [[ -n "$CANDIDATE" ]] && git cat-file -e "${CANDIDATE}^{commit}" 2>/dev/null; then
+              BASE_SHA="$CANDIDATE"
+            elif [[ -n "$EVENT_BEFORE" && "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              BASE_SHA="$EVENT_BEFORE"
+            fi
+
+            if [[ -z "$BASE_SHA" ]]; then
+              BUILD_MODE="ALL"
+              SHOULD_BUILD="true"
+            elif [[ "$BASE_SHA" == "$HEAD_SHA" ]]; then
+              echo "Commit $HEAD_SHA sudah pernah di-build. Skip."
+            else
+              BUILD_MODE=$(classify_changes "$BASE_SHA" "$HEAD_SHA")
+              if [[ "$BUILD_MODE" == "EXCLUDED_ONLY" ]]; then
+                echo "Hanya file/folder yang dikecualikan yang berubah. Mengakhiri build."
+              elif [[ "$BUILD_MODE" == "SINGLE" || "$BUILD_MODE" == "SOME_NOT_ALL" ]]; then
+                declare -A MOD_SET=()
+                while IFS= read -r file; do
+                  [[ -z "$file" || "$file" != */* ]] && continue
+                  top_dir="${file%%/*}"
+                  is_excluded_dir "$top_dir" && continue
+                  if is_extension_module "$top_dir"; then
+                    MOD_SET["$top_dir"]=1
+                  fi
+                done < <(git -c core.quotepath=false diff --name-only "$BASE_SHA" "$HEAD_SHA")
+                MODULES=$(printf '%s\n' "${!MOD_SET[@]}" | sort | tr '\n' ' ' | sed 's/ *$//')
+                SHOULD_BUILD="true"
+              elif [[ "$BUILD_MODE" == "ALL" ]]; then
+                SHOULD_BUILD="true"
+              fi
             fi
           fi
 
-          echo "build_all=$BUILD_ALL" >> "$GITHUB_OUTPUT"
+          echo "Mode deteksi: $BUILD_MODE | Modul: ${MODULES:-<all/none>}"
+          echo "build_mode=$BUILD_MODE" >> "$GITHUB_OUTPUT"
           echo "modules=$MODULES" >> "$GITHUB_OUTPUT"
           echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
 
@@ -141,21 +221,19 @@ jobs:
       - name: Build Plugins
         if: steps.detect.outputs.should_build == 'true'
         env:
-          BUILD_ALL: ${{ steps.detect.outputs.build_all }}
+          BUILD_MODE: ${{ steps.detect.outputs.build_mode }}
           MODULES: ${{ steps.detect.outputs.modules }}
         run: |
-          set -e
+          set -euo pipefail
           cd "$GITHUB_WORKSPACE/src"
           chmod +x gradlew
 
-          if [[ "$BUILD_ALL" == "true" ]]; then
-            echo "Menjalankan full build semua modul..."
+          if [[ "$BUILD_MODE" == "ALL" ]]; then
             rm -f "$GITHUB_WORKSPACE/builds/"*.cs3 "$GITHUB_WORKSPACE/builds/plugins.json"
             ./gradlew make makePluginsJson
             find . -mindepth 3 -maxdepth 3 -path "./*/build/*.cs3" -type f -exec cp -f {} "$GITHUB_WORKSPACE/builds/" \;
             cp -f build/plugins.json "$GITHUB_WORKSPACE/builds/" || echo "No plugins.json found"
           else
-            echo "Menjalankan build selektif untuk: $MODULES"
             read -r -a MOD_LIST <<< "$MODULES"
             TASKS=()
             for mod in "${MOD_LIST[@]}"; do
@@ -177,13 +255,9 @@ jobs:
               exit 0
             fi
 
-            # Generate ulang plugins.json tanpa meng-compile ulang modul lain
-            ./gradlew makePluginsJson -x make
-
-            python3 - "$GITHUB_WORKSPACE/builds/plugins.json" "build/plugins.json" "$GITHUB_WORKSPACE/builds" "$UPDATED_LIST" <<'PY'
-          import json
-          import os
-          import sys
+            if ./gradlew makePluginsJson -x make && [[ -f "build/plugins.json" ]]; then
+              python3 - "$GITHUB_WORKSPACE/builds/plugins.json" "build/plugins.json" "$GITHUB_WORKSPACE/builds" "$UPDATED_LIST" <<'PY'
+          import json, os, sys
           from urllib.parse import urlparse
 
           old_path, new_path, builds_dir, updated_path = sys.argv[1:5]
@@ -193,7 +267,7 @@ jobs:
               base = os.path.basename(url_path)
               if not base and entry.get("internalName"):
                   base = f"{entry['internalName']}.cs3"
-              return base
+              return base.lower()
 
           def load_list(path):
               if not os.path.exists(path):
@@ -203,7 +277,7 @@ jobs:
               return data if isinstance(data, list) else []
 
           with open(updated_path, "r", encoding="utf-8") as f:
-              updated_names = {line.strip().lower() for line in f if line.strip()}
+              updated = {line.strip().lower() for line in f if line.strip()}
 
           existing_files = {
               name.lower(): name
@@ -212,32 +286,30 @@ jobs:
           }
 
           merged = {}
-          for entry in load_list(old_path):
-              key = cs3_key(entry).lower()
-              if key and key in existing_files:
-                  merged[key] = entry
+          for e in load_list(old_path):
+              k = cs3_key(e)
+              if k and k in existing_files:
+                  merged[k] = e
 
-          for entry in load_list(new_path):
-              key = cs3_key(entry).lower()
-              if key in updated_names and key in existing_files:
-                  real_path = os.path.join(builds_dir, existing_files[key])
-                  entry["fileSize"] = os.path.getsize(real_path)
-                  merged[key] = entry
+          for e in load_list(new_path):
+              k = cs3_key(e)
+              if k in updated and k in existing_files:
+                  e["fileSize"] = os.path.getsize(os.path.join(builds_dir, existing_files[k]))
+                  merged[k] = e
 
-          result = sorted(
-              merged.values(),
-              key=lambda e: (e.get("internalName") or e.get("name") or "").lower()
-          )
+          result = sorted(merged.values(), key=lambda x: (x.get("internalName") or x.get("name") or "").lower())
           with open(old_path, "w", encoding="utf-8") as f:
               json.dump(result, f, indent=2, ensure_ascii=False)
-          print(f"Updated plugins.json ({len(result)} total, {len(updated_names)} diperbarui)")
           PY
+            else
+              echo "WARN: makePluginsJson gagal pada partial build; mempertahankan plugins.json lama di branch builds."
+            fi
           fi
 
       - name: Push builds
         if: steps.detect.outputs.should_build == 'true'
         run: |
-          set -e
+          set -euo pipefail
           cd "$GITHUB_WORKSPACE/builds"
           git config --local user.email "actions@github.com"
           git config --local user.name "GitHub Actions"
