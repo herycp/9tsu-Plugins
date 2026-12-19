@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -56,6 +57,7 @@ class TVerProvider : MainAPI() {
         private val CANONICAL_REGEX = Regex("""canonical"\s*href="(https?://tver\.jp/[^"]+)"""")
         private val LINK_PARAM_REGEX = Regex("""&link=(https?://tver\.jp/[^?&]+)[?&]""")
         private val POLICY_KEY_REGEX = Regex("""policyKey["']?\s*[:=]\s*["']([^"']+)["']""")
+        private val EP_NUM_REGEX = Regex("""(?:第\s*(\d+)\s*話|#\s*(\d+))""")
     }
 
     // =====================================================================
@@ -114,6 +116,33 @@ class TVerProvider : MainAPI() {
         return firstResp
     }
 
+    private suspend fun <T> retryOnFailure(
+        times: Int = 2,
+        block: suspend () -> T
+    ): T {
+        var lastError: Exception? = null
+        repeat(times) { attempt ->
+            try {
+                return block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < times - 1) {
+                    delay(500L * (attempt + 1))
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Request gagal setelah $times percobaan")
+    }
+
+    private fun extractEpisodeNumber(c: EpisodeContent): Int? {
+        c.no?.takeIf { it > 0 }?.let { return it }
+        val text = "${c.title.orEmpty()} ${c.seriesTitle.orEmpty()}"
+        val match = EP_NUM_REGEX.find(text) ?: return null
+        return (match.groupValues[1].ifBlank { match.groupValues[2] }).toIntOrNull()
+    }
+
     private fun buildPoster(episodeId: String, version: String = "5", size: String = "small"): String =
         "https://statics.tver.jp/images/content/thumbnail/episode/$size/$episodeId.jpg?v=$version"
 
@@ -130,29 +159,36 @@ class TVerProvider : MainAPI() {
     }
 
     // =====================================================================
-    // HOME — tag categories (paralel, dikelompokkan per seriesID)
+    // HOME — tag categories (batch 2 tag + retry, dikelompokkan per seriesID)
     // =====================================================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ensureSession()
-        val lists = coroutineScope {
-            TAGS.map { tag ->
-                async {
-                    try {
-                        val items = fetchTagEpisodes(tag)
-                        if (items.isNotEmpty()) {
-                            HomePageList(tag.replaceFirstChar { it.uppercase() }, items)
-                        } else {
+        val lists = mutableListOf<HomePageList>()
+
+        for (batch in TAGS.chunked(2)) {
+            val batchResults = coroutineScope {
+                batch.map { tag ->
+                    async {
+                        try {
+                            val items = retryOnFailure(times = 2) { fetchTagEpisodes(tag) }
+                            if (items.isNotEmpty()) {
+                                HomePageList(tag.replaceFirstChar { it.uppercase() }, items)
+                            } else {
+                                Log.w(name, "Tag '$tag' kosong dari API")
+                                null
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(name, "Gagal memuat tag '$tag' setelah retry: ${e.message}")
                             null
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(name, "Gagal memuat tag '$tag': ${e.message}")
-                        null
                     }
-                }
-            }.awaitAll().filterNotNull()
+                }.awaitAll().filterNotNull()
+            }
+            lists.addAll(batchResults)
         }
+
         return newHomePageResponse(lists, false)
     }
 
@@ -289,20 +325,24 @@ class TVerProvider : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // Series -> Season -> Episodes (paralel)
+    // Series -> Season -> Episodes (sorting menaik + retry + log skip)
     // ---------------------------------------------------------------------
     private suspend fun loadSeries(seriesId: String, url: String): LoadResponse {
         val (seriesResp, seasonsResp) = coroutineScope {
             val seriesDeferred = async {
-                getWithSession(
-                    "https://platform-api.tver.jp/service/api/v2/callSeries/$seriesId"
-                ).parsedSafe<SeriesInfoResponse>()
+                retryOnFailure(2) {
+                    getWithSession(
+                        "https://platform-api.tver.jp/service/api/v2/callSeries/$seriesId"
+                    ).parsedSafe<SeriesInfoResponse>()
+                }
             }
             val seasonsDeferred = async {
-                app.get(
-                    "https://service-api.tver.jp/api/v1/callSeriesSeasons/$seriesId",
-                    headers = PLATFORM_HEADERS
-                ).parsedSafe<SeasonsResponse>()
+                retryOnFailure(2) {
+                    app.get(
+                        "https://service-api.tver.jp/api/v1/callSeriesSeasons/$seriesId",
+                        headers = PLATFORM_HEADERS
+                    ).parsedSafe<SeasonsResponse>()
+                }
             }
             seriesDeferred.await() to seasonsDeferred.await()
         }
@@ -313,39 +353,56 @@ class TVerProvider : MainAPI() {
             .filter { it.type == "season" }
             .mapNotNull { it.content?.id?.takeIf { id -> id.isNotBlank() } }
 
-        val episodes = coroutineScope {
-            seasonIds.mapIndexed { index, seasonId ->
-                val seasonNum = index + 1
-                async {
-                    try {
-                        val epsResp = getWithSession(
-                            "https://platform-api.tver.jp/service/api/v1/callSeasonEpisodes/$seasonId"
-                        ).parsedSafe<SeasonEpisodesResponse>()
+        val seenEpIds = mutableSetOf<String>()
+        val episodes = mutableListOf<Episode>()
 
-                        epsResp?.result?.contents.orEmpty().mapNotNull { item ->
-                            if (item.type != "episode") return@mapNotNull null
-                            val c = item.content ?: return@mapNotNull null
-                            val epId = c.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                            val epTitle = listOfNotNull(c.seriesTitle, c.title)
-                                .joinToString(" ")
-                                .ifBlank { epId }
-
-                            newEpisode("$mainUrl/episodes/$epId") {
-                                this.name = epTitle
-                                this.episode = c.no
-                                this.season = seasonNum
-                                this.posterUrl = buildPoster(epId, c.version?.takeIf { it.isNotBlank() } ?: "5")
-                                this.description = c.description
-                            }
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(name, "Gagal memuat season '$seasonId': ${e.message}")
-                        emptyList()
-                    }
+        seasonIds.forEachIndexed { index, seasonId ->
+            val seasonNum = index + 1
+            try {
+                val epsResp = retryOnFailure(2) {
+                    getWithSession(
+                        "https://platform-api.tver.jp/service/api/v1/callSeasonEpisodes/$seasonId"
+                    ).parsedSafe<SeasonEpisodesResponse>()
                 }
-            }.awaitAll().flatten()
+
+                val rawContents = epsResp?.result?.contents.orEmpty().asReversed()
+                val seasonEpisodes = rawContents.mapNotNull { item ->
+                    val c = item.content
+                    if (c == null) {
+                        Log.d(name, "Skip item kosong di season=$seasonId type=${item.type}")
+                        return@mapNotNull null
+                    }
+                    val epId = c.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    if (item.type != "episode") {
+                        Log.d(name, "Skip non-episode: id=$epId type=${item.type} title=${c.title}")
+                        return@mapNotNull null
+                    }
+                    if (!seenEpIds.add(epId)) return@mapNotNull null
+
+                    val epTitle = listOfNotNull(c.seriesTitle, c.title)
+                        .joinToString(" ")
+                        .ifBlank { epId }
+
+                    newEpisode("$mainUrl/episodes/$epId") {
+                        this.name = epTitle
+                        this.episode = extractEpisodeNumber(c)
+                        this.season = seasonNum
+                        this.posterUrl = buildPoster(epId, c.version?.takeIf { it.isNotBlank() } ?: "5")
+                        this.description = c.description
+                    }
+                }.sortedWith(
+                    compareBy<Episode>(
+                        { it.season ?: 1 },
+                        { it.episode ?: Int.MAX_VALUE }
+                    )
+                )
+
+                episodes.addAll(seasonEpisodes)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(name, "Gagal memuat season '$seasonId' setelah retry: ${e.message}")
+            }
         }
 
         return newTvSeriesLoadResponse(seriesTitle, url, TvType.TvSeries, episodes) {
