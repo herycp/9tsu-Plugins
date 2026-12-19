@@ -44,7 +44,11 @@ class TVerProvider : MainAPI() {
         private const val MAX_CANONICAL_DEPTH = 2
 
         private val TAGS = listOf("variety", "drama", "anime", "documentary", "sports", "other")
-        private val PLATFORM_HEADERS = mapOf("x-tver-platform-type" to "web")
+        private val PLATFORM_HEADERS = mapOf(
+            "x-tver-platform-type" to "web",
+            "Origin" to "https://tver.jp",
+            "Referer" to "https://tver.jp/"
+        )
 
         private val URL_REGEX = Regex("""tver\.jp/(series|episodes?|corner|feature|lp)/([a-zA-Z0-9]+)""")
         private val EPISODE_ID_REGEX = Regex("""tver\.jp/episodes?/([a-zA-Z0-9]+)""")
@@ -126,7 +130,7 @@ class TVerProvider : MainAPI() {
     }
 
     // =====================================================================
-    // HOME — tag categories (paralel)
+    // HOME — tag categories (paralel, dikelompokkan per seriesID)
     // =====================================================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ensureSession()
@@ -157,20 +161,40 @@ class TVerProvider : MainAPI() {
             "https://platform-api.tver.jp/service/api/v1/callTagSearch/$tag"
         ).parsedSafe<TagSearchResponse>()
 
+        val seenSeries = mutableSetOf<String>()
+
         return response?.result?.contents.orEmpty().mapNotNull { item ->
             if (item.type != "episode") return@mapNotNull null
             val c = item.content ?: return@mapNotNull null
-            val id = c.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val title = listOfNotNull(c.seriesTitle, c.title)
-                .joinToString(" ")
-                .ifBlank { id }
+            val epId = c.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val poster = buildPoster(epId, c.version?.takeIf { it.isNotBlank() } ?: "5")
+            val seriesId = c.seriesID?.takeIf { it.isNotBlank() }
 
-            newMovieSearchResponse(
-                name = title,
-                url = "$mainUrl/episodes/$id",
-                type = TvType.Movie
-            ) {
-                this.posterUrl = buildPoster(id, c.version?.takeIf { it.isNotBlank() } ?: "5")
+            if (seriesId != null) {
+                if (!seenSeries.add(seriesId)) return@mapNotNull null
+                val seriesTitle = c.seriesTitle?.takeIf { it.isNotBlank() }
+                    ?: c.title?.takeIf { it.isNotBlank() }
+                    ?: seriesId
+
+                newTvSeriesSearchResponse(
+                    name = seriesTitle,
+                    url = "$mainUrl/series/$seriesId",
+                    type = TvType.TvSeries
+                ) {
+                    this.posterUrl = poster
+                }
+            } else {
+                val title = listOfNotNull(c.seriesTitle, c.title)
+                    .joinToString(" ")
+                    .ifBlank { epId }
+
+                newMovieSearchResponse(
+                    name = title,
+                    url = "$mainUrl/episodes/$epId",
+                    type = TvType.Movie
+                ) {
+                    this.posterUrl = poster
+                }
             }
         }
     }
@@ -275,8 +299,9 @@ class TVerProvider : MainAPI() {
                 ).parsedSafe<SeriesInfoResponse>()
             }
             val seasonsDeferred = async {
-                getWithSession(
-                    "https://service-api.tver.jp/api/v1/callSeriesSeasons/$seriesId"
+                app.get(
+                    "https://service-api.tver.jp/api/v1/callSeriesSeasons/$seriesId",
+                    headers = PLATFORM_HEADERS
                 ).parsedSafe<SeasonsResponse>()
             }
             seriesDeferred.await() to seasonsDeferred.await()
@@ -415,7 +440,7 @@ class TVerProvider : MainAPI() {
                 url,
                 headers = buildMap {
                     put("Accept", "application/json")
-                    put("Origin", "https://players.streaks.jp")
+                    put("Origin", mainUrl)
                     put("Referer", "$mainUrl/")
                     if (!apiKey.isNullOrBlank()) put("X-Streaks-Api-Key", apiKey)
                 }
