@@ -257,7 +257,7 @@ class TVerProvider : MainAPI() {
 
         val playback = videoInfo?.toPlaybackData(episodeId) ?: PlaybackData(episodeId = episodeId)
 
-        return newMovieLoadResponse(title, url, TvType.Movie, toJson(playback)) {
+        return newMovieLoadResponse(title, url, TvType.Movie, playback.toJson()) {
             this.posterUrl = buildPoster(episodeId, version)
             this.plot = videoInfo?.description ?: ep.description
             this.year = videoInfo?.releaseYear
