@@ -226,7 +226,10 @@ jobs:
                   d for d in os.listdir(".")
                   if os.path.isdir(d)
                   and d not in excluded
-                  and (os.path.exists(os.path.join(d, "build.gradle.kts")) or os.path.exists(os.path.join(d, "build.gradle")))
+                  and (
+                      os.path.exists(os.path.join(d, "build.gradle.kts"))
+                      or os.path.exists(os.path.join(d, "build.gradle"))
+                  )
               )
           else:
               targets = [m for m in modules_arg.split() if m]
@@ -236,8 +239,14 @@ jobs:
               sys.exit(0)
 
           # Referensi: `version = 17` di build.gradle.kts
-          int_pattern = re.compile(r'^(?P<prefix>[ \t]*version[ \t]*=[ \t]*)(?P<ver>\d+)(?P<suffix>[ \t]*(?://.*)?)$', re.MULTILINE)
-          semver_pattern = re.compile(r'^(?P<prefix>[ \t]*version[ \t]*=[ \t]*["\'])(?P<maj>\d+)\.(?P<min>\d+)\.(?P<pat>\d+)(?P<quote>["\'](?P<suffix>[ \t]*(?://.*)?))$', re.MULTILINE)
+          int_pattern = re.compile(
+              r'^(?P<prefix>[ \t]*version[ \t]*=[ \t]*)(?P<ver>\d+)(?P<suffix>[ \t]*(?://.*)?)$',
+              re.MULTILINE
+          )
+          semver_pattern = re.compile(
+              r'^(?P<prefix>[ \t]*version[ \t]*=[ \t]*["\'])(?P<maj>\d+)\.(?P<min>\d+)\.(?P<pat>\d+)(?P<quote>["\'](?P<suffix>[ \t]*(?://.*)?))$',
+              re.MULTILINE
+          )
 
           for mod in targets:
               for fname in ("build.gradle.kts", "build.gradle"):
@@ -247,26 +256,25 @@ jobs:
                   with open(path, "r", encoding="utf-8") as f:
                       content = f.read()
 
-                  changed = False
-
                   def repl_int(m):
-                      nonlocal changed
                       new_ver = int(m.group("ver")) + 1
-                      changed = True
                       print(f"BUMP {path}: {m.group('ver')} -> {new_ver}")
                       return f"{m.group('prefix')}{new_ver}{m.group('suffix')}"
 
                   def repl_semver(m):
-                      nonlocal changed
                       new_pat = int(m.group("pat")) + 1
                       new_ver = f"{m.group('maj')}.{m.group('min')}.{new_pat}"
-                      changed = True
                       print(f"BUMP {path}: {m.group('maj')}.{m.group('min')}.{m.group('pat')} -> {new_ver}")
                       return f"{m.group('prefix')}{new_ver}{m.group('quote')}"
 
-                  new_content = int_pattern.sub(repl_int, content, count=1)
-                  if not changed:
-                      new_content = semver_pattern.sub(repl_semver, content, count=1)
+                  changed = False
+                  new_content, count = int_pattern.subn(repl_int, content, count=1)
+                  if count > 0:
+                      changed = True
+                  else:
+                      new_content, count = semver_pattern.subn(repl_semver, content, count=1)
+                      if count > 0:
+                          changed = True
 
                   if changed:
                       with open(path, "w", encoding="utf-8") as f:
