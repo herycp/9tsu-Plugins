@@ -28,6 +28,9 @@ class RakutenChannelProvider : MainAPI() {
         private const val KOYEB_PROXY_BASE = "https://obnoxious-elysia-herycp-161a17d4.koyeb.app/api/rakuten/playlist.m3u"
         private const val EZDRM_PROXY = "https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token="
         private const val PAGE_SIZE = 10
+
+        // UUID standar Widevine (sama dengan WIDEVINE_DRM_UUID di Cloudstream)
+        private const val WIDEVINE_UUID = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
     }
 
     // --- DYNAMIC MAIN PAGE ---
@@ -265,31 +268,70 @@ class RakutenChannelProvider : MainAPI() {
 
         if (streamUrl.isBlank()) return false
 
-        // 1. Jika memiliki lisensi / widevineToken -> gunakan Koyeb M3U proxy
+        // ============================================================
+        // 1. [OFFICIAL DRM API] — Coba pakai ExtractorLink resmi
+        //    Cloudstream (non-DASH / HLS Widevine).
+        // ============================================================
         if (!widevineToken.isNullOrBlank()) {
-            val licenseUrl = "$EZDRM_PROXY$widevineToken"
-            val encodedStream = URLEncoder.encode(streamUrl, "UTF-8")
-            val encodedLicense = URLEncoder.encode(licenseUrl, "UTF-8")
-            val remotePlaylistUrl =
-                "$KOYEB_PROXY_BASE?stream=$encodedStream&license=$encodedLicense"
+            try {
+                val licenseUrl = "$EZDRM_PROXY$widevineToken"
+                Log.d(TAG, "[Official DRM] Membuat ExtractorLink untuk: $streamUrl")
+                Log.d(TAG, "[Official DRM] License URL: $licenseUrl")
 
-            Log.d(TAG, "[DRM] Mengirim ke player via Koyeb M3U Proxy: $remotePlaylistUrl")
-
-            callback.invoke(
-                newExtractorLink(
-                    source = this.name,
-                    name = "${this.name} (IPTV M3U)",
-                    url = remotePlaylistUrl,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = "$mainUrl/"
-                    this.headers = getHeaders()
-                }
-            )
-            return true
+                callback.invoke(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "${this.name} (Official DRM)",
+                        url = streamUrl,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.headers = getHeaders()
+                        this.drmUuid = WIDEVINE_UUID
+                        this.licenseUrl = licenseUrl
+                    }
+                )
+                Log.d(TAG, "[Official DRM] ExtractorLink berhasil dibuat.")
+            } catch (e: Exception) {
+                Log.e(TAG, "[Official DRM] Gagal membuat ExtractorLink official.", e)
+            }
         }
 
-        // 2. Jika tidak ada lisensi -> playback langsung M3U8 biasa seperti semula
+        // ============================================================
+        // 2. [BACKUP] — Koyeb M3U Proxy (server 3rd party).
+        //    Tetap dikirim ke callback sebagai cadangan, jadi player
+        //    bisa fallback kalau link official gagal.
+        // ============================================================
+        if (!widevineToken.isNullOrBlank()) {
+            try {
+                val licenseUrl = "$EZDRM_PROXY$widevineToken"
+                val encodedStream = URLEncoder.encode(streamUrl, "UTF-8")
+                val encodedLicense = URLEncoder.encode(licenseUrl, "UTF-8")
+                val remotePlaylistUrl =
+                    "$KOYEB_PROXY_BASE?stream=$encodedStream&license=$encodedLicense"
+
+                Log.d(TAG, "[Koyeb Backup] Mengirim ke player via Koyeb M3U Proxy: $remotePlaylistUrl")
+
+                callback.invoke(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "${this.name} (Koyeb Backup)",
+                        url = remotePlaylistUrl,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.headers = getHeaders()
+                    }
+                )
+                return true
+            } catch (e: Exception) {
+                Log.e(TAG, "[Koyeb Backup] Gagal membuat link cadangan.", e)
+            }
+        }
+
+        // ============================================================
+        // 3. [NON-DRM] — Playback langsung M3U8 biasa (tidak berubah).
+        // ============================================================
         Log.d(TAG, "[NON-DRM] Mengirim stream langsung: $streamUrl")
         callback.invoke(
             newExtractorLink(
