@@ -29,7 +29,7 @@ class RakutenChannelProvider : MainAPI() {
         private const val EZDRM_PROXY = "https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token="
         private const val PAGE_SIZE = 10
 
-        // UUID standar Widevine (sama dengan WIDEVINE_DRM_UUID di Cloudstream)
+        // UUID standar Widevine
         private const val WIDEVINE_UUID = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
     }
 
@@ -269,38 +269,37 @@ class RakutenChannelProvider : MainAPI() {
         if (streamUrl.isBlank()) return false
 
         // ============================================================
-        // 1. [OFFICIAL DRM API] — Coba pakai ExtractorLink resmi
-        //    Cloudstream (non-DASH / HLS Widevine).
+        // 1. [OFFICIAL DRM API] — Pakai newDrmExtractorLink (resmi
+        //    Cloudstream) untuk HLS Widevine non-DASH.
         // ============================================================
         if (!widevineToken.isNullOrBlank()) {
             try {
                 val licenseUrl = "$EZDRM_PROXY$widevineToken"
-                Log.d(TAG, "[Official DRM] Membuat ExtractorLink untuk: $streamUrl")
+                Log.d(TAG, "[Official DRM] Membuat DRM ExtractorLink untuk: $streamUrl")
                 Log.d(TAG, "[Official DRM] License URL: $licenseUrl")
 
                 callback.invoke(
-                    newExtractorLink(
+                    newDrmExtractorLink(
                         source = this.name,
                         name = "${this.name} (Official DRM)",
                         url = streamUrl,
-                        type = ExtractorLinkType.M3U8
+                        type = ExtractorLinkType.M3U8,
+                        uuid = WIDEVINE_UUID
                     ) {
                         this.referer = "$mainUrl/"
                         this.headers = getHeaders()
-                        this.drmUuid = WIDEVINE_UUID
                         this.licenseUrl = licenseUrl
                     }
                 )
-                Log.d(TAG, "[Official DRM] ExtractorLink berhasil dibuat.")
+                Log.d(TAG, "[Official DRM] DRM ExtractorLink berhasil dibuat.")
             } catch (e: Exception) {
-                Log.e(TAG, "[Official DRM] Gagal membuat ExtractorLink official.", e)
+                Log.e(TAG, "[Official DRM] Gagal membuat DRM ExtractorLink official.", e)
             }
         }
 
         // ============================================================
         // 2. [BACKUP] — Koyeb M3U Proxy (server 3rd party).
-        //    Tetap dikirim ke callback sebagai cadangan, jadi player
-        //    bisa fallback kalau link official gagal.
+        //    Tetap dikirim sebagai cadangan.
         // ============================================================
         if (!widevineToken.isNullOrBlank()) {
             try {
@@ -330,7 +329,7 @@ class RakutenChannelProvider : MainAPI() {
         }
 
         // ============================================================
-        // 3. [NON-DRM] — Playback langsung M3U8 biasa (tidak berubah).
+        // 3. [NON-DRM] — Playback langsung M3U8 biasa.
         // ============================================================
         Log.d(TAG, "[NON-DRM] Mengirim stream langsung: $streamUrl")
         callback.invoke(
