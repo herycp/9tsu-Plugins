@@ -74,7 +74,7 @@ jobs:
           is_extension_module() {
             local d="$1"
             [[ -d "$d" ]] || return 1
-            is_excluded_dir "$d" && return 1
+            is_excluded_dir "$d" && return 0
             [[ -f "$d/build.gradle.kts" || -f "$d/build.gradle" ]]
           }
 
@@ -134,7 +134,6 @@ jobs:
                 TOTAL_FILES=$((TOTAL_FILES + 1))
                 echo "DIFF: $file"
 
-                # File/folder Gradle global (bukan .github/workflows) memicu ALL
                 case "$file" in
                   build.gradle|build.gradle.kts|settings.gradle|settings.gradle.kts|gradle.properties|gradlew|gradlew.bat|gradle/*|buildSrc/*)
                     FORCE_ALL="true"
@@ -202,6 +201,80 @@ jobs:
         if: steps.detect.outputs.should_build == 'true'
         run: yes | sdkmanager --licenses > /dev/null || true
 
+      - name: Bump Plugin Versions
+        if: steps.detect.outputs.should_build == 'true'
+        env:
+          BUILD_MODE: ${{ steps.detect.outputs.build_mode }}
+          MODULES: ${{ steps.detect.outputs.modules }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/src"
+
+          python3 - "$BUILD_MODE" "$MODULES" <<'PY'
+          import os, re, sys
+
+          build_mode = sys.argv[1]
+          modules_arg = sys.argv[2].strip()
+
+          excluded = {
+              ".github", ".git", ".gradle", "gradle", "buildSrc",
+              "build", "docs", "scripts", "tests", "test"
+          }
+
+          if build_mode == "ALL":
+              targets = sorted(
+                  d for d in os.listdir(".")
+                  if os.path.isdir(d)
+                  and d not in excluded
+                  and (os.path.exists(os.path.join(d, "build.gradle.kts")) or os.path.exists(os.path.join(d, "build.gradle")))
+              )
+          else:
+              targets = [m for m in modules_arg.split() if m]
+
+          if not targets:
+              print("Tidak ada modul untuk di-bump versinya.")
+              sys.exit(0)
+
+          # Referensi: `version = 17` di build.gradle.kts
+          int_pattern = re.compile(r'^(?P<prefix>[ \t]*version[ \t]*=[ \t]*)(?P<ver>\d+)(?P<suffix>[ \t]*(?://.*)?)$', re.MULTILINE)
+          semver_pattern = re.compile(r'^(?P<prefix>[ \t]*version[ \t]*=[ \t]*["\'])(?P<maj>\d+)\.(?P<min>\d+)\.(?P<pat>\d+)(?P<quote>["\'](?P<suffix>[ \t]*(?://.*)?))$', re.MULTILINE)
+
+          for mod in targets:
+              for fname in ("build.gradle.kts", "build.gradle"):
+                  path = os.path.join(mod, fname)
+                  if not os.path.exists(path):
+                      continue
+                  with open(path, "r", encoding="utf-8") as f:
+                      content = f.read()
+
+                  changed = False
+
+                  def repl_int(m):
+                      nonlocal changed
+                      new_ver = int(m.group("ver")) + 1
+                      changed = True
+                      print(f"BUMP {path}: {m.group('ver')} -> {new_ver}")
+                      return f"{m.group('prefix')}{new_ver}{m.group('suffix')}"
+
+                  def repl_semver(m):
+                      nonlocal changed
+                      new_pat = int(m.group("pat")) + 1
+                      new_ver = f"{m.group('maj')}.{m.group('min')}.{new_pat}"
+                      changed = True
+                      print(f"BUMP {path}: {m.group('maj')}.{m.group('min')}.{m.group('pat')} -> {new_ver}")
+                      return f"{m.group('prefix')}{new_ver}{m.group('quote')}"
+
+                  new_content = int_pattern.sub(repl_int, content, count=1)
+                  if not changed:
+                      new_content = semver_pattern.sub(repl_semver, content, count=1)
+
+                  if changed:
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(new_content)
+                  else:
+                      print(f"WARN: pola version tidak ditemukan di {path}")
+          PY
+
       - name: Build Plugins
         if: steps.detect.outputs.should_build == 'true'
         env:
@@ -216,7 +289,12 @@ jobs:
             rm -f "$GITHUB_WORKSPACE/builds/"*.cs3 "$GITHUB_WORKSPACE/builds/plugins.json"
             ./gradlew make makePluginsJson
             find . -mindepth 3 -maxdepth 3 -path "./*/build/*.cs3" -type f -exec cp -f {} "$GITHUB_WORKSPACE/builds/" \;
-            cp -f build/plugins.json "$GITHUB_WORKSPACE/builds/" || echo "No plugins.json found"
+            if [[ -f "build/plugins.json" ]]; then
+              cp -f build/plugins.json "$GITHUB_WORKSPACE/builds/plugins.json"
+            else
+              echo "ERROR: build/plugins.json tidak ditemukan pada FULL build."
+              exit 1
+            fi
           else
             read -r -a MOD_LIST <<< "$MODULES"
             TASKS=()
@@ -239,19 +317,30 @@ jobs:
               exit 0
             fi
 
+            echo "=== Updated CS3 files ==="
+            cat "$UPDATED_LIST"
+
             if ./gradlew makePluginsJson -x make && [[ -f "build/plugins.json" ]]; then
               python3 - "$GITHUB_WORKSPACE/builds/plugins.json" "build/plugins.json" "$GITHUB_WORKSPACE/builds" "$UPDATED_LIST" <<'PY'
-          import json, os, sys
+          import hashlib, json, os, sys
           from urllib.parse import urlparse
 
           old_path, new_path, builds_dir, updated_path = sys.argv[1:5]
 
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
           def cs3_key(entry):
               url_path = urlparse(entry.get("url", "")).path
               base = os.path.basename(url_path)
-              if not base and entry.get("internalName"):
-                  base = f"{entry['internalName']}.cs3"
-              return base.lower()
+              if base.lower().endswith(".cs3"):
+                  return base.lower()
+              internal = (entry.get("internalName") or "").strip().lower()
+              return f"{internal}.cs3" if internal else ""
 
           def load_list(path):
               if not os.path.exists(path):
@@ -269,26 +358,77 @@ jobs:
               if name.lower().endswith(".cs3")
           }
 
+          new_entries_by_key = {}
+          for e in load_list(new_path):
+              k = cs3_key(e)
+              if k:
+                  new_entries_by_key[k] = e
+
           merged = {}
           for e in load_list(old_path):
               k = cs3_key(e)
               if k and k in existing_files:
                   merged[k] = e
 
-          for e in load_list(new_path):
-              k = cs3_key(e)
-              if k in updated and k in existing_files:
-                  e["fileSize"] = os.path.getsize(os.path.join(builds_dir, existing_files[k]))
-                  merged[k] = e
+          for k in updated:
+              if k not in existing_files:
+                  continue
+              actual_file = os.path.join(builds_dir, existing_files[k])
+              if k in new_entries_by_key:
+                  entry = dict(new_entries_by_key[k])
+              else:
+                  entry = merged.get(k, {})
+                  print(f"WARN: {k} tidak ditemukan di build/plugins.json baru; mempertahankan metadata lama.", file=sys.stderr)
+              entry["fileSize"] = os.path.getsize(actual_file)
+              if "sha256" in entry:
+                  entry["sha256"] = sha256_file(actual_file)
+              merged[k] = entry
 
           result = sorted(merged.values(), key=lambda x: (x.get("internalName") or x.get("name") or "").lower())
           with open(old_path, "w", encoding="utf-8") as f:
               json.dump(result, f, indent=2, ensure_ascii=False)
           PY
             else
-              echo "WARN: makePluginsJson gagal pada partial build; mempertahankan plugins.json lama di branch builds."
+              echo "ERROR: makePluginsJson gagal pada partial build; membatalkan push agar plugins.json tidak stale."
+              exit 1
             fi
           fi
+
+          python3 - "$GITHUB_WORKSPACE/builds" <<'PY'
+          import json, os, sys
+
+          builds_dir = sys.argv[1]
+          plugins_path = os.path.join(builds_dir, "plugins.json")
+          with open(plugins_path, "r", encoding="utf-8") as f:
+              entries = json.load(f)
+
+          cs3_map = {
+              name.lower(): os.path.join(builds_dir, name)
+              for name in os.listdir(builds_dir)
+              if name.lower().endswith(".cs3")
+          }
+
+          mismatches = []
+          for e in entries:
+              internal = (e.get("internalName") or e.get("name") or "").strip()
+              key = f"{internal.lower()}.cs3" if internal else ""
+              path = cs3_map.get(key)
+              if not path or not os.path.exists(path):
+                  mismatches.append(f"MISSING_CS3: {internal} ({key})")
+                  continue
+              actual_size = os.path.getsize(path)
+              expected_size = e.get("fileSize")
+              if expected_size is not None and actual_size != expected_size:
+                  mismatches.append(f"SIZE_MISMATCH: {internal} actual={actual_size} json={expected_size}")
+
+          if mismatches:
+              print("Audit plugins.json menemukan ketidaksesuaian:")
+              for m in mismatches:
+                  print(" -", m)
+              sys.exit(1)
+
+          print(f"Audit OK: {len(entries)} entri plugins.json sinkron dengan file .cs3.")
+          PY
 
       - name: Push builds
         if: steps.detect.outputs.should_build == 'true'
@@ -299,8 +439,8 @@ jobs:
           git config --local user.name "GitHub Actions"
           git add -A
           if [[ -n $(git status -s) ]]; then
-            git commit --amend -m "Build $GITHUB_SHA" || git commit -m "Build $GITHUB_SHA"
-            git push --force
+            git commit -m "Build $GITHUB_SHA"
+            git push origin HEAD:builds
           else
             echo "No changes to push"
           fi
