@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import kotlinx.coroutines.runBlocking
 import java.net.URLEncoder
+import java.util.UUID
 
 class RakutenChannelProvider : MainAPI() {
     override var mainUrl = "https://channel.rakuten.co.jp"
@@ -29,8 +30,9 @@ class RakutenChannelProvider : MainAPI() {
         private const val EZDRM_PROXY = "https://widevine-dash.ezdrm.com/proxy?pX=97B7F0&token="
         private const val PAGE_SIZE = 10
 
-        // UUID standar Widevine
-        private const val WIDEVINE_UUID = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+        // Tipe HARUS java.util.UUID, bukan String
+        private val WIDEVINE_UUID: UUID =
+            UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
     }
 
     // --- DYNAMIC MAIN PAGE ---
@@ -269,8 +271,7 @@ class RakutenChannelProvider : MainAPI() {
         if (streamUrl.isBlank()) return false
 
         // ============================================================
-        // 1. [OFFICIAL DRM API] — Pakai newDrmExtractorLink (resmi
-        //    Cloudstream) untuk HLS Widevine non-DASH.
+        // 1. [OFFICIAL DRM API] — newDrmExtractorLink dengan UUID yang benar
         // ============================================================
         if (!widevineToken.isNullOrBlank()) {
             try {
@@ -298,8 +299,7 @@ class RakutenChannelProvider : MainAPI() {
         }
 
         // ============================================================
-        // 2. [BACKUP] — Koyeb M3U Proxy (server 3rd party).
-        //    Tetap dikirim sebagai cadangan.
+        // 2. [BACKUP] — Koyeb M3U Proxy (server 3rd party)
         // ============================================================
         if (!widevineToken.isNullOrBlank()) {
             try {
@@ -329,7 +329,7 @@ class RakutenChannelProvider : MainAPI() {
         }
 
         // ============================================================
-        // 3. [NON-DRM] — Playback langsung M3U8 biasa.
+        // 3. [NON-DRM] — Playback langsung M3U8 biasa
         // ============================================================
         Log.d(TAG, "[NON-DRM] Mengirim stream langsung: $streamUrl")
         callback.invoke(
