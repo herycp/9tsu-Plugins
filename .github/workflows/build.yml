@@ -238,7 +238,6 @@ jobs:
               print("Tidak ada modul untuk di-bump versinya.")
               sys.exit(0)
 
-          # Referensi: `version = 17` di build.gradle.kts
           int_pattern = re.compile(
               r'^(?P<prefix>[ \t]*version[ \t]*=[ \t]*)(?P<ver>\d+)(?P<suffix>[ \t]*(?://.*)?)$',
               re.MULTILINE
@@ -327,6 +326,39 @@ jobs:
 
             echo "=== Updated CS3 files ==="
             cat "$UPDATED_LIST"
+
+            # Salin .cs3 lama dari builds branch ke masing-masing modul yang tidak di-build
+            # agar writeCacheEntry tidak gagal karena cs3File tidak ditemukan.
+            for dir in */; do
+              mod="${dir%/}"
+              [[ -d "$mod" ]] || continue
+              case "$mod" in
+                .github|.git|.gradle|gradle|buildSrc|build|docs|scripts|tests|test) continue ;;
+              esac
+              if [[ ! -f "$mod/build.gradle.kts" && ! -f "$mod/build.gradle" ]]; then
+                continue
+              fi
+
+              # Jika sudah ada .cs3 baru hasil build, lewati
+              if compgen -G "$mod/build/*.cs3" > /dev/null 2>&1; then
+                continue
+              fi
+
+              mkdir -p "$mod/build"
+              src_cs3=""
+              if [[ -f "$GITHUB_WORKSPACE/builds/${mod}.cs3" ]]; then
+                src_cs3="$GITHUB_WORKSPACE/builds/${mod}.cs3"
+              else
+                src_cs3=$(find "$GITHUB_WORKSPACE/builds" -maxdepth 1 -type f -iname "${mod}.cs3" | head -n 1 || true)
+              fi
+
+              if [[ -n "$src_cs3" && -f "$src_cs3" ]]; then
+                cp -f "$src_cs3" "$mod/build/${mod}.cs3"
+                echo "Copied old cs3 for $mod -> $mod/build/${mod}.cs3"
+              else
+                echo "WARN: cs3 lama untuk modul $mod tidak ditemukan di builds/"
+              fi
+            done
 
             if ./gradlew makePluginsJson -x make && [[ -f "build/plugins.json" ]]; then
               python3 - "$GITHUB_WORKSPACE/builds/plugins.json" "build/plugins.json" "$GITHUB_WORKSPACE/builds" "$UPDATED_LIST" <<'PY'
