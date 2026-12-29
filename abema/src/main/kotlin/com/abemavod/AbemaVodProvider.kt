@@ -64,6 +64,9 @@ class AbemaVodProvider : MainAPI() {
     private val clearKeyUuid = UUID.fromString("e2719d58-a985-b3c9-781a-b030af78d30e")
     private val TAG = "AbemaVodProvider"
 
+    // [SUPER_DB] Proxy server untuk fallback key lintas channel
+    private val superDbProxyUrl = "https://obnoxious-elysia-herycp-161a17d4.koyeb.app/api/abema/clearkey/super"
+
     private val objectMapper = ObjectMapper()
 
     private val defaultHeaders = mapOf(
@@ -71,6 +74,11 @@ class AbemaVodProvider : MainAPI() {
         "Accept" to "application/json",
         "Origin" to "https://abema.tv",
         "Referer" to "https://abema.tv/",
+    )
+
+    private val superDbHeaders = mapOf(
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept" to "application/json",
     )
 
     // --- TOKEN CACHE ---
@@ -311,6 +319,20 @@ class AbemaVodProvider : MainAPI() {
         @JsonProperty("episodeGroupContents") val episodeGroupContents: List<ProgramEntry> = emptyList(),
     )
 
+    // [SUPER_DB] Response dari proxy super_db
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class SuperDbKeyItem(
+        @JsonProperty("kty") val kty: String? = null,
+        @JsonProperty("kid") val kid: String? = null,
+        @JsonProperty("k") val k: String? = null,
+    )
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class SuperDbResponse(
+        @JsonProperty("keys") val keys: List<SuperDbKeyItem> = emptyList(),
+        @JsonProperty("type") val type: String? = null,
+    )
+
     private suspend fun getCachedOrFreshToken(forceRefresh: Boolean = false): String? {
         val now = System.currentTimeMillis()
         if (!forceRefresh) {
@@ -341,6 +363,236 @@ class AbemaVodProvider : MainAPI() {
         } else {
             Log.w(TAG, "[AUTH] Token kosong, lanjut tanpa Authorization header")
             defaultHeaders
+        }
+    }
+
+    // ============================================================
+    //  [SUPER_DB] Fetch ClearKey dari proxy server
+    //  Return Pair(kidB64Url, keyB64Url) atau null kalau gagal
+    // ============================================================
+    private suspend fun fetchClearKeyFromSuperDb(kidB64Url: String): Pair<String, String>? {
+        val encodedKid = URLEncoder.encode(kidB64Url, "UTF-8")
+        val url = "$superDbProxyUrl?kid=$encodedKid"
+        logStep("SUPER_DB", "GET $superDbProxyUrl?kid=$kidB64Url")
+
+        val resp = runCatching {
+            app.get(url, headers = superDbHeaders, timeout = 20).parsedSafe<SuperDbResponse>()
+        }.onFailure {
+            Log.w(TAG, "[SUPER_DB] request gagal: ${it.message}")
+        }.getOrNull()
+
+        if (resp == null) {
+            Log.w(TAG, "[SUPER_DB] response null")
+            return null
+        }
+
+        logStep("SUPER_DB", "keys.size=${resp.keys.size} type=${resp.type}")
+        val firstKey = resp.keys.firstOrNull()
+        if (firstKey == null || firstKey.k.isNullOrBlank()) {
+            Log.w(TAG, "[SUPER_DB] tidak ada key untuk kid=$kidB64Url")
+            return null
+        }
+
+        val returnedKid = firstKey.kid?.takeIf { it.isNotBlank() } ?: kidB64Url
+        val normalizedKid = AbemaAuthCrypto.kidToBase64Url(returnedKid)
+        val normalizedKey = AbemaAuthCrypto.normalizeToB64UrlString(firstKey.k)
+
+        if (normalizedKey.isNullOrBlank()) {
+            Log.w(TAG, "[SUPER_DB] normalize key null/blank")
+            return null
+        }
+
+        // Validasi 16-byte
+        val raw = runCatching {
+            Base64.getUrlDecoder().decode(
+                normalizedKey.padEnd(((normalizedKey.length + 3) / 4) * 4, '=')
+            )
+        }.getOrNull()
+        if (raw == null || raw.size != 16) {
+            Log.w(TAG, "[SUPER_DB] key size=${raw?.size ?: 0} (harusnya 16)")
+            return null
+        }
+
+        logStep("SUPER_DB", "RESULT kid=$normalizedKid k=${pv(normalizedKey, 30)}")
+        return Pair(normalizedKid, normalizedKey)
+    }
+
+    // ============================================================
+    //  [ABEMA] Fetch ClearKey dari license server Abema
+    //  Return Pair(kidB64Url, keyB64Url) atau null kalau gagal
+    //  (null akan memicu fallback ke super-db)
+    // ============================================================
+    private suspend fun fetchClearKeyFromAbemaLicense(
+        episodeId: String,
+        kidB64: String,
+        kidStr: String,
+        headers: Map<String, String>,
+    ): Pair<String, String>? {
+        return try {
+            logStep("DASH", "STEP 4 request media token...")
+            val mediaToken = AbemaAuthCrypto.getMediaToken()
+            logStep("DASH", "STEP 4 mediaToken=${maskSecret(mediaToken)}")
+
+            val licenseUrl =
+                "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=program"
+            logStep(
+                "DASH",
+                "STEP 5 license URL: ${licenseUrl.replace(mediaToken, "<TOKEN>")}",
+            )
+            val jsonPayload = objectMapper.writeValueAsString(
+                mapOf("kids" to listOf(kidB64), "type" to "temporary")
+            )
+            logStep("DASH", "STEP 5 payload: $jsonPayload")
+
+            val licenseHeaders = headers + mapOf(
+                "Content-Type" to "application/json",
+                "Accept" to "application/json",
+            )
+
+            val licResp = app.post(
+                licenseUrl,
+                headers = licenseHeaders,
+                requestBody = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType()),
+            )
+            logStep("DASH", "STEP 5 HTTP=${licResp.code} bodyLen=${licResp.text.length}")
+            Log.v(TAG, "  [DASH] license raw body=${pv(licResp.text, 300)}")
+
+            if (licResp.code != 200) {
+                Log.w(TAG, "[DASH-ABEMA] HTTP ${licResp.code} → return null")
+                return null
+            }
+
+            val rootNode = objectMapper.readTree(licResp.text)
+            val keysNode = rootNode.get("keys")
+            val keysCount = keysNode?.size() ?: 0
+            logStep("DASH", "STEP 6 keys array size=$keysCount")
+
+            if (keysNode == null || !keysNode.isArray || keysCount == 0) {
+                Log.w(TAG, "[DASH-ABEMA] Tidak ada keys di response → return null")
+                return null
+            }
+
+            val keyObj = keysNode.get(0)
+            val kVal = keyObj.get("k")?.asText().orEmpty()
+            val serverKidRaw = keyObj.get("kid")?.asText().orEmpty()
+
+            logStep("DASH", "STEP 6 kVal(len=${kVal.length}) dots=${kVal.count { it == '.' }}")
+            Log.v(TAG, "  [DASH] kVal preview=${pv(kVal, 60)}")
+            logStep("DASH", "STEP 6 serverKid='$serverKidRaw'")
+
+            val rawRespKid = serverKidRaw.ifBlank { kidB64 }
+            val kidB64Url = AbemaAuthCrypto.kidToBase64Url(rawRespKid)
+            logStep("DASH", "STEP 7 rawRespKid='$rawRespKid' -> kidB64Url='$kidB64Url'")
+            if (serverKidRaw.isBlank()) {
+                logStep("DASH", "STEP 7 (fallback dipakai karena server kid kosong)")
+            }
+
+            val keyB64Url: String? = if (kVal.count { it == '.' } >= 2) {
+                val parts = kVal.split(".")
+                logStep("DASH", "STEP 8 (encrypted k) parts=${parts.size}")
+                for ((i, p) in parts.withIndex()) {
+                    logStep(
+                        "DASH",
+                        "STEP 8   part[$i] len=${p.length} preview=${pv(p, 30)}",
+                    )
+                }
+
+                val kSlice = parts[0]
+                val ySlice = parts[1]
+                val hashIv = parts.last()
+                val versionFlag = ySlice.lastOrNull()?.toString().orEmpty()
+                logStep("DASH", "STEP 8 ySlice full='${pv(ySlice, 40)}' versionFlag='$versionFlag'")
+                logStep("DASH", "STEP 8 hashIv(len=${hashIv.length})='$hashIv'")
+
+                val memberId = AbemaAuthCrypto.getMemberId().takeUnless { it.isNullOrBlank() } ?: run {
+                    getCachedOrFreshToken(forceRefresh = true)
+                    AbemaAuthCrypto.getMemberId()
+                }
+                logStep("DASH", "STEP 8 memberId=${maskSecret(memberId)}")
+
+                if (memberId.isNullOrBlank()) {
+                    Log.w(TAG, "[DASH-ABEMA] memberId kosong — tidak bisa derive key")
+                    null
+                } else {
+                    val kSliceRaw = AbemaAuthCrypto.decodeBase58(kSlice)
+                    logStep(
+                        "DASH",
+                        "STEP 10 decodeBase58(kSlice) -> ${hx(kSliceRaw, 32)} (${kSliceRaw.size} bytes)",
+                    )
+
+                    val idCandidates = linkedSetOf(
+                        "kidB64:$kidB64" to kidB64,
+                        "kidB64Url:$kidB64Url" to kidB64Url,
+                        "serverKidRaw:$serverKidRaw" to serverKidRaw,
+                        "kidClean:$kidStr" to kidStr,
+                        "episodeId:$episodeId" to episodeId,
+                    )
+
+                    var resolved: String? = null
+                    for ((candLabel, candId) in idCandidates) {
+                        if (candId.isBlank()) continue
+                        logStep(
+                            "DASH",
+                            "STEP 9-12 mencoba cand=$candLabel (len=${candId.length})",
+                        )
+                        val derivedY = runCatching {
+                            AbemaAuthCrypto.getYKey(candId, memberId, ySlice)
+                        }.onFailure {
+                            Log.w(TAG, "  [DASH] getYKey($candLabel) error: ${it.message}")
+                        }.getOrNull() ?: continue
+
+                        logStep("DASH", "STEP 9 [$candLabel] derivedY=${hx(derivedY, 16)}")
+
+                        val rawDec = runCatching {
+                            AbemaAuthCrypto.aesDecryptBytes(hashIv, derivedY, kSliceRaw)
+                        }.onFailure {
+                            Log.w(TAG, "  [DASH] aesDecryptBytes($candLabel) error: ${it.message}")
+                        }.getOrNull() ?: continue
+
+                        logStep(
+                            "DASH",
+                            "STEP 11 [$candLabel] decrypted=${hx(rawDec, 32)} (${rawDec.size} bytes)",
+                        )
+
+                        val normalized = AbemaAuthCrypto.normalizeKeyToB64Url(rawDec, candLabel)
+                        logStep("DASH", "STEP 12 [$candLabel] normalized=${pv(normalized, 30)}")
+                        if (!normalized.isNullOrBlank()) {
+                            resolved = normalized
+                            break
+                        }
+                    }
+                    resolved
+                }
+            } else if (kVal.isNotBlank()) {
+                logStep("DASH", "STEP 8 (plain k, tidak ada titik)")
+                val normalized = AbemaAuthCrypto.normalizeToB64UrlString(kVal)
+                logStep("DASH", "STEP 8 normalizedKeyB64Url=${pv(normalized, 30)}")
+                normalized
+            } else {
+                Log.w(TAG, "[DASH-ABEMA] kVal kosong")
+                null
+            }
+
+            if (keyB64Url.isNullOrBlank()) {
+                Log.w(TAG, "[DASH-ABEMA] keyB64Url null/blank → return null")
+                return null
+            }
+
+            // Validasi 16-byte
+            val raw = runCatching {
+                Base64.getUrlDecoder().decode(
+                    keyB64Url.padEnd(((keyB64Url.length + 3) / 4) * 4, '=')
+                )
+            }.getOrNull()
+            if (raw == null || raw.size != 16) {
+                Log.w(TAG, "[DASH-ABEMA] key size=${raw?.size ?: 0} (harusnya 16) → return null")
+                return null
+            }
+
+            Pair(kidB64Url, keyB64Url)
+        } catch (e: Exception) {
+            Log.e(TAG, "[DASH-ABEMA] Exception ${e.javaClass.simpleName}: ${e.message}", e)
+            null
         }
     }
 
@@ -770,8 +1022,16 @@ class AbemaVodProvider : MainAPI() {
                     groupName = batch.groupName,
                     isFree = isFree,
                 )
+
+                // [SUPER_DB] Tandai URL episode NON-FREE dengan ?nonfree=1
+                val episodeUrl = if (isFree) {
+                    "$mainUrl/video/episode/$epId"
+                } else {
+                    "$mainUrl/video/episode/$epId?nonfree=1"
+                }
+
                 episodes.add(
-                    newEpisode("$mainUrl/video/episode/$epId") {
+                    newEpisode(episodeUrl) {
                         this.name = finalTitle
                         this.season = batch.seasonSeq
                         this.episode = epCounter
@@ -835,8 +1095,13 @@ class AbemaVodProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val episodeId = data.substringAfter("/video/episode/").substringBefore("?").substringBefore("/").trim()
-        logHeader("LINKS", "episodeId='$episodeId' data='$data'")
+        val isNonFree = data.contains("nonfree=1", ignoreCase = true)
+        val episodeId = data.substringAfter("/video/episode/")
+            .substringBefore("?")
+            .substringBefore("/")
+            .trim()
+
+        logHeader("LINKS", "episodeId='$episodeId' isNonFree=$isNonFree data='$data'")
         if (episodeId.isEmpty()) {
             Log.e(TAG, "[LINKS] episodeId kosong — abort")
             return false
@@ -847,9 +1112,13 @@ class AbemaVodProvider : MainAPI() {
         var emittedAny = false
 
         // ============================================================
-        //  OPSI 1: DASH CLEARKEY (OPSI A: C.CLEARKEY_UUID + LocalMediaDrmCallback)
+        //  OPSI 1: DASH CLEARKEY
+        //  - MPD harus accessible (dapat default_KID)
+        //  - Coba sumber key sesuai urutan; kalau gagal → lanjut sumber berikutnya
+        //    * NON-FREE : super-db → abema-license
+        //    * FREE     : abema-license → super-db
         // ============================================================
-        logHeader("DASH", "Memproses DASH ClearKey (Opsi A)")
+        logHeader("DASH", "Memproses DASH ClearKey (nonfree=$isNonFree)")
         try {
             val mpdResult = fetchMpdWithKid(episodeId, headers)
             val mpdUrl = mpdResult?.first ?: "$vodCdnBase/program/$episodeId/manifest.mpd"
@@ -867,191 +1136,84 @@ class AbemaVodProvider : MainAPI() {
                     val kidB64 = AbemaAuthCrypto.kidToBase64Url(rawDefaultKid)
                     logStep("DASH", "STEP 3 kidB64(url-safe)='$kidB64'")
 
-                    logStep("DASH", "STEP 4 request media token...")
-                    val mediaToken = AbemaAuthCrypto.getMediaToken()
-                    logStep("DASH", "STEP 4 mediaToken=${maskSecret(mediaToken)}")
-
-                    val licenseUrl =
-                        "https://license.p-c3-e.abema-tv.com/abematv-dash?t=$mediaToken&cid=$episodeId&ct=program"
-                    logStep(
-                        "DASH",
-                        "STEP 5 license URL: ${licenseUrl.replace(mediaToken, "<TOKEN>")}",
-                    )
-                    val jsonPayload = objectMapper.writeValueAsString(
-                        mapOf("kids" to listOf(kidB64), "type" to "temporary")
-                    )
-                    logStep("DASH", "STEP 5 payload: $jsonPayload")
-
-                    val licenseHeaders = headers + mapOf(
-                        "Content-Type" to "application/json",
-                        "Accept" to "application/json",
-                    )
-
-                    val licResp = app.post(
-                        licenseUrl,
-                        headers = licenseHeaders,
-                        requestBody = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType()),
-                    )
-                    logStep("DASH", "STEP 5 HTTP=${licResp.code} bodyLen=${licResp.text.length}")
-                    Log.v(TAG, "  [DASH] license raw body=${pv(licResp.text, 300)}")
-
-                    val rootNode = objectMapper.readTree(licResp.text)
-                    val keysNode = rootNode.get("keys")
-                    val keysCount = keysNode?.size() ?: 0
-                    logStep("DASH", "STEP 6 keys array size=$keysCount")
-
-                    if (keysNode == null || !keysNode.isArray || keysCount == 0) {
-                        Log.w(TAG, "[DASH] Tidak ada keys di response — lanjut proses HLS")
+                    // [SUPER_DB] Urutan sumber key sesuai kondisi episode
+                    val keySourceOrder = if (isNonFree) {
+                        listOf("super-db", "abema-license")
                     } else {
-                        val keyObj = keysNode.get(0)
-                        val kVal = keyObj.get("k")?.asText().orEmpty()
-                        val serverKidRaw = keyObj.get("kid")?.asText().orEmpty()
+                        listOf("abema-license", "super-db")
+                    }
+                    logStep("DASH", "Urutan sumber key: ${keySourceOrder.joinToString(" → ")}")
 
-                        logStep("DASH", "STEP 6 kVal(len=${kVal.length}) dots=${kVal.count { it == '.' }}")
-                        Log.v(TAG, "  [DASH] kVal preview=${pv(kVal, 60)}")
-                        logStep("DASH", "STEP 6 serverKid='$serverKidRaw'")
+                    var keyB64Url: String? = null
+                    var kidB64Url: String = kidB64
+                    var keySource: String = "none"
 
-                        val rawRespKid = serverKidRaw.ifBlank { kidB64 }
-                        val kidB64Url = AbemaAuthCrypto.kidToBase64Url(rawRespKid)
-                        logStep("DASH", "STEP 7 rawRespKid='$rawRespKid' -> kidB64Url='$kidB64Url'")
-                        if (serverKidRaw.isBlank()) {
-                            logStep("DASH", "STEP 7 (fallback dipakai karena server kid kosong)")
+                    for (source in keySourceOrder) {
+                        if (!keyB64Url.isNullOrBlank()) break
+                        logStep("DASH", "── Mencoba sumber: $source ──")
+                        val result: Pair<String, String>? = when (source) {
+                            "super-db" -> fetchClearKeyFromSuperDb(kidB64)
+                            "abema-license" -> fetchClearKeyFromAbemaLicense(episodeId, kidB64, kidStr, headers)
+                            else -> null
                         }
-
-                        val keyB64Url: String? = if (kVal.count { it == '.' } >= 2) {
-                            val parts = kVal.split(".")
-                            logStep("DASH", "STEP 8 (encrypted k) parts=${parts.size}")
-                            for ((i, p) in parts.withIndex()) {
-                                logStep(
-                                    "DASH",
-                                    "STEP 8   part[$i] len=${p.length} preview=${pv(p, 30)}",
-                                )
-                            }
-
-                            val kSlice = parts[0]
-                            val ySlice = parts[1]
-                            val hashIv = parts.last()
-                            val versionFlag = ySlice.lastOrNull()?.toString().orEmpty()
-                            logStep("DASH", "STEP 8 ySlice full='${pv(ySlice, 40)}' versionFlag='$versionFlag'")
-                            logStep("DASH", "STEP 8 hashIv(len=${hashIv.length})='$hashIv'")
-
-                            val memberId = AbemaAuthCrypto.getMemberId().takeUnless { it.isNullOrBlank() } ?: run {
-                                getCachedOrFreshToken(forceRefresh = true)
-                                AbemaAuthCrypto.getMemberId()
-                            }
-                            logStep("DASH", "STEP 8 memberId=${maskSecret(memberId)}")
-
-                            if (memberId.isNullOrBlank()) {
-                                Log.w(TAG, "[DASH] memberId kosong — tidak bisa derive key")
-                                null
-                            } else {
-                                val kSliceRaw = AbemaAuthCrypto.decodeBase58(kSlice)
-                                logStep(
-                                    "DASH",
-                                    "STEP 10 decodeBase58(kSlice) -> ${hx(kSliceRaw, 32)} (${kSliceRaw.size} bytes)",
-                                )
-
-                                val idCandidates = linkedSetOf(
-                                    "kidB64:$kidB64" to kidB64,
-                                    "kidB64Url:$kidB64Url" to kidB64Url,
-                                    "serverKidRaw:$serverKidRaw" to serverKidRaw,
-                                    "kidClean:$kidStr" to kidStr,
-                                    "episodeId:$episodeId" to episodeId,
-                                )
-
-                                var resolved: String? = null
-                                for ((candLabel, candId) in idCandidates) {
-                                    if (candId.isBlank()) continue
-                                    logStep(
-                                        "DASH",
-                                        "STEP 9-12 mencoba cand=$candLabel (len=${candId.length})",
-                                    )
-                                    val derivedY = runCatching {
-                                        AbemaAuthCrypto.getYKey(candId, memberId, ySlice)
-                                    }.onFailure {
-                                        Log.w(TAG, "  [DASH] getYKey($candLabel) error: ${it.message}")
-                                    }.getOrNull() ?: continue
-
-                                    logStep("DASH", "STEP 9 [$candLabel] derivedY=${hx(derivedY, 16)}")
-
-                                    val rawDec = runCatching {
-                                        AbemaAuthCrypto.aesDecryptBytes(hashIv, derivedY, kSliceRaw)
-                                    }.onFailure {
-                                        Log.w(TAG, "  [DASH] aesDecryptBytes($candLabel) error: ${it.message}")
-                                    }.getOrNull() ?: continue
-
-                                    logStep(
-                                        "DASH",
-                                        "STEP 11 [$candLabel] decrypted=${hx(rawDec, 32)} (${rawDec.size} bytes)",
-                                    )
-
-                                    val normalized = AbemaAuthCrypto.normalizeKeyToB64Url(rawDec, candLabel)
-                                    logStep("DASH", "STEP 12 [$candLabel] normalized=${pv(normalized, 30)}")
-                                    if (!normalized.isNullOrBlank()) {
-                                        resolved = normalized
-                                        break
-                                    }
-                                }
-                                resolved
-                            }
-                        } else if (kVal.isNotBlank()) {
-                            logStep("DASH", "STEP 8 (plain k, tidak ada titik)")
-                            val normalized = AbemaAuthCrypto.normalizeToB64UrlString(kVal)
-                            logStep("DASH", "STEP 8 normalizedKeyB64Url=${pv(normalized, 30)}")
-                            normalized
+                        if (result != null) {
+                            kidB64Url = result.first
+                            keyB64Url = result.second
+                            keySource = source
+                            Log.i(TAG, "[DASH] ✅ key didapat dari source=$source")
                         } else {
-                            Log.w(TAG, "[DASH] kVal kosong")
-                            null
+                            Log.w(TAG, "[DASH] ❌ source=$source gagal → lanjut ke sumber berikutnya")
                         }
+                    }
 
-                        if (keyB64Url.isNullOrBlank()) {
-                            Log.w(TAG, "[DASH] Key null/blank setelah semua kandidat — lanjut proses HLS")
-                        } else {
-                            logStep("DASH", "STEP 13 keyB64Url(len=${keyB64Url.length})='$keyB64Url'")
-                            val keyBytes = runCatching {
-                                Base64.getUrlDecoder().decode(
-                                    keyB64Url.padEnd(((keyB64Url.length + 3) / 4) * 4, '=')
-                                )
-                            }.getOrNull()
+                    // ---------- COMMON EMIT DASH ----------
+                    if (keyB64Url.isNullOrBlank()) {
+                        Log.w(TAG, "[DASH] ❌ Semua sumber key gagal (order=${keySourceOrder.joinToString(",")})")
+                    } else {
+                        logStep("DASH", "STEP 13 keyB64Url(len=${keyB64Url.length})='$keyB64Url'")
+                        val keyBytes = runCatching {
+                            Base64.getUrlDecoder().decode(
+                                keyB64Url.padEnd(((keyB64Url.length + 3) / 4) * 4, '=')
+                            )
+                        }.getOrNull()
 
-                            logStep("DASH", "STEP 13 keyBytes decoded=${hx(keyBytes, 16)}")
+                        logStep("DASH", "STEP 13 keyBytes decoded=${hx(keyBytes, 16)}")
 
-                            if (keyBytes != null && keyBytes.size == 16) {
-                                logStep(
-                                    "DASH",
-                                    "STEP 14 VALID — key 16 byte, emit DASH ClearKey link (Opsi A)",
-                                )
-                                val drmLink = newDrmExtractorLink(
-                                    source = this.name,
-                                    name = "${this.name} DASH",
-                                    url = mpdUrl,
-                                    type = ExtractorLinkType.DASH,
-                                    uuid = clearKeyUuid,
-                                ) {
-                                    this.kid = kidB64Url
-                                    this.key = keyB64Url
-                                    this.kty = "oct"
-                                    this.keyRequestParameters = hashMapOf()
-                                    this.headers = headers
-                                    this.referer = "$mainUrl/"
-                                    this.quality = Qualities.Unknown.value
-                                }
-
-                                logStep(
-                                    "DASH",
-                                    "STEP 15 PRE-EMIT uuid=$clearKeyUuid kid=$kidB64Url key=${pv(keyB64Url, 20)}",
-                                )
-                                inspectDrmLinkProperties(drmLink)
-
-                                callback(drmLink)
-                                emittedAny = true
-                                Log.i(TAG, "[DASH] ✅ DASH option emitted")
-                            } else {
-                                Log.w(
-                                    TAG,
-                                    "[DASH] ❌ Key size=${keyBytes?.size ?: 0} (harusnya 16) — lanjut proses HLS",
-                                )
+                        if (keyBytes != null && keyBytes.size == 16) {
+                            logStep(
+                                "DASH",
+                                "STEP 14 VALID — key 16 byte, emit DASH ClearKey (source=$keySource, nonfree=$isNonFree)",
+                            )
+                            val drmLink = newDrmExtractorLink(
+                                source = this.name,
+                                name = "${this.name} DASH",
+                                url = mpdUrl,
+                                type = ExtractorLinkType.DASH,
+                                uuid = clearKeyUuid,
+                            ) {
+                                this.kid = kidB64Url
+                                this.key = keyB64Url
+                                this.kty = "oct"
+                                this.keyRequestParameters = hashMapOf()
+                                this.headers = headers
+                                this.referer = "$mainUrl/"
+                                this.quality = Qualities.Unknown.value
                             }
+
+                            logStep(
+                                "DASH",
+                                "STEP 15 PRE-EMIT uuid=$clearKeyUuid kid=$kidB64Url key=${pv(keyB64Url, 20)} source=$keySource",
+                            )
+                            inspectDrmLinkProperties(drmLink)
+
+                            callback(drmLink)
+                            emittedAny = true
+                            Log.i(TAG, "[DASH] ✅ DASH option emitted (source=$keySource)")
+                        } else {
+                            Log.w(
+                                TAG,
+                                "[DASH] ❌ Key size=${keyBytes?.size ?: 0} (harusnya 16)",
+                            )
                         }
                     }
                 }
@@ -1061,7 +1223,7 @@ class AbemaVodProvider : MainAPI() {
         }
 
         // ============================================================
-        //  OPSI 2: HLS PROXY (DIPROSES JUGA SEBAGAI OPTION PLAYBACK)
+        //  OPSI 2: HLS PROXY
         // ============================================================
         logHeader("HLS", "Memproses HLS Proxy sebagai option playback")
         ensureProxyStarted()
