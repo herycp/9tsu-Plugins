@@ -1,283 +1,283 @@
 [
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/5mio.orgProvider.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "5mio.orgProvider",
-        "internalName": "5mio.orgProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "Lorem ipsum",
-        "fileSize": 31020,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "ja",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-aee2388e67a2b360797465f6ae67a921ad3f2d2de2d8d62154780e8350529f55"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/9tsu.inProvider.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "9tsu.inProvider",
-        "internalName": "9tsu.inProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "9tsu.in provider",
-        "fileSize": 30158,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "ja",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-caeffde60b818329d8fd20f48c342c44bd65b555232f06f8bf286fabc7e05bd4"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/9tsu.vipProvider.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "9tsu.vipProvider",
-        "internalName": "9tsu.vipProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "Lorem ipsum",
-        "fileSize": 30320,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "ja",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-9a88175730187d5e592dda38d55a9ff27aa115a69ebf87a9576e449440a2a52d"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/9tsufixProvider.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "9tsufixProvider",
-        "internalName": "9tsufixProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "9tsu.in provider",
-        "fileSize": 47238,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "ja",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-c2b04fe808d40aad43e4f8bda950bd71526a3b91a4d7434a258e3f2e59c5277d"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/abema.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "abema",
-        "internalName": "abema",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "abema provider",
-        "fileSize": 104610,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "ja",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-be2c9abddcb59c0038ce96e34c8d6c44d3d0f992a027ec1bd91d1c680f92face"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/AsiaFlixProvider.cs3",
-        "status": 1,
-        "version": 2,
-        "name": "AsiaFlixProvider",
-        "internalName": "AsiaFlixProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "asiaflix.in provider",
-        "fileSize": 135757,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "en",
-        "tvTypes": [
-            "Movie",
-            "TvSeries",
-            "AsianDrama"
-        ],
-        "apiVersion": 1,
-        "fileHash": "sha256-0d6544ecf048785c55deb8c09e77b7f21a75fdec656fe4032c79808fdc199d6b"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/DramacoolProvider.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "DramacoolProvider",
-        "internalName": "DramacoolProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "dramacool.my provider",
-        "fileSize": 42397,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "en",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-4b727093d4b02834f4d622734b7465ab7c7c69ec6080a8694987b9edaa09cee4"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/DramikaProvider.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "DramikaProvider",
-        "internalName": "DramikaProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "dramika.com provider",
-        "fileSize": 21472,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "en",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-133111e4c4a1468895a84f79d7f5ec1205a3999f7f250c1d871872fb92a6836d"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/fawesome.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "fawesome",
-        "internalName": "fawesome",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "fawesome provider",
-        "fileSize": 42102,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "en",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-7cc6542e06ba23bf658353018d0a6ab3b5bc3b9239c3fa84e312c0d88f2cd431"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/KodasusakaProvider.cs3",
-        "status": 1,
-        "version": 9,
-        "name": "KodasusakaProvider",
-        "internalName": "KodasusakaProvider",
-        "authors": [
-            "ByAyzen"
-        ],
-        "description": "Watch online The Yagyu Code: Secret Scrolls on Japanese Classic Movies and TVSeries (https://jp-films.com) with English Subtitle.",
-        "fileSize": 24679,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "en",
-        "tvTypes": [
-            "AsianDrama"
-        ],
-        "iconUrl": "https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=http://kodasusaka.com&size=128",
-        "apiVersion": 1,
-        "fileHash": "sha256-1d0549248185253b0c3bf9c06485a904faee4e189ad07905311fb7011bdac2bd"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/MyAsianTvProvider.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "MyAsianTvProvider",
-        "internalName": "MyAsianTvProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "myasiantv provider",
-        "fileSize": 26409,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "en",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-94b4ab509eedd8fe62566addf2acbeeb5cef2f5f2e49ff95288626459698d4a7"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/NoritvProvider.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "NoritvProvider",
-        "internalName": "NoritvProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "noritv.com Provider",
-        "fileSize": 24546,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "ja",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-37f13e0e736d5c5d309ec6d3acf018bf921e7583a301e7546d311c7ed7eaf85e"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/RChannelProvider.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "RChannelProvider",
-        "internalName": "RChannelProvider",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "Rakuten channel Provider",
-        "fileSize": 31592,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "ja",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-24f4eee73ff07c0ae109261557c0b7ff471f482e2a768a27b1c0a52ba309e875"
-    },
-    {
-        "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/tver.cs3",
-        "status": 1,
-        "version": 18,
-        "name": "tver",
-        "internalName": "tver",
-        "authors": [
-            "Herycp"
-        ],
-        "description": "tver provider",
-        "fileSize": 60930,
-        "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
-        "language": "ja",
-        "tvTypes": [
-            "Movie"
-        ],
-        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
-        "apiVersion": 1,
-        "fileHash": "sha256-3b7260b8bdd239923a134de475c2b62bb0518b5832f99cbe6f38c38201c4e1b5"
-    }
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/5mio.orgProvider.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "5mio.orgProvider",
+    "internalName": "5mio.orgProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "Lorem ipsum",
+    "fileSize": 31020,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "ja",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-aee2388e67a2b360797465f6ae67a921ad3f2d2de2d8d62154780e8350529f55"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/9tsu.inProvider.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "9tsu.inProvider",
+    "internalName": "9tsu.inProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "9tsu.in provider",
+    "fileSize": 30158,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "ja",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-caeffde60b818329d8fd20f48c342c44bd65b555232f06f8bf286fabc7e05bd4"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/9tsu.vipProvider.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "9tsu.vipProvider",
+    "internalName": "9tsu.vipProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "Lorem ipsum",
+    "fileSize": 30320,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "ja",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-9a88175730187d5e592dda38d55a9ff27aa115a69ebf87a9576e449440a2a52d"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/9tsufixProvider.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "9tsufixProvider",
+    "internalName": "9tsufixProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "9tsu.in provider",
+    "fileSize": 47238,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "ja",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-c2b04fe808d40aad43e4f8bda950bd71526a3b91a4d7434a258e3f2e59c5277d"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/abema.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "abema",
+    "internalName": "abema",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "abema provider",
+    "fileSize": 110286,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "ja",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-a598a731a0d4eaf7877c525415ec6f8731b904b3dd87eebf2ac9099feaf33b9a"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/AsiaFlixProvider.cs3",
+    "status": 1,
+    "version": 2,
+    "name": "AsiaFlixProvider",
+    "internalName": "AsiaFlixProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "asiaflix.in provider",
+    "fileSize": 135757,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "en",
+    "tvTypes": [
+      "Movie",
+      "TvSeries",
+      "AsianDrama"
+    ],
+    "apiVersion": 1,
+    "fileHash": "sha256-0d6544ecf048785c55deb8c09e77b7f21a75fdec656fe4032c79808fdc199d6b"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/DramacoolProvider.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "DramacoolProvider",
+    "internalName": "DramacoolProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "dramacool.my provider",
+    "fileSize": 42397,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "en",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-4b727093d4b02834f4d622734b7465ab7c7c69ec6080a8694987b9edaa09cee4"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/DramikaProvider.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "DramikaProvider",
+    "internalName": "DramikaProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "dramika.com provider",
+    "fileSize": 21472,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "en",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-133111e4c4a1468895a84f79d7f5ec1205a3999f7f250c1d871872fb92a6836d"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/fawesome.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "fawesome",
+    "internalName": "fawesome",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "fawesome provider",
+    "fileSize": 42102,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "en",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-7cc6542e06ba23bf658353018d0a6ab3b5bc3b9239c3fa84e312c0d88f2cd431"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/KodasusakaProvider.cs3",
+    "status": 1,
+    "version": 9,
+    "name": "KodasusakaProvider",
+    "internalName": "KodasusakaProvider",
+    "authors": [
+      "ByAyzen"
+    ],
+    "description": "Watch online The Yagyu Code: Secret Scrolls on Japanese Classic Movies and TVSeries (https://jp-films.com) with English Subtitle.",
+    "fileSize": 24679,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "en",
+    "tvTypes": [
+      "AsianDrama"
+    ],
+    "iconUrl": "https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=http://kodasusaka.com&size=128",
+    "apiVersion": 1,
+    "fileHash": "sha256-1d0549248185253b0c3bf9c06485a904faee4e189ad07905311fb7011bdac2bd"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/MyAsianTvProvider.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "MyAsianTvProvider",
+    "internalName": "MyAsianTvProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "myasiantv provider",
+    "fileSize": 26409,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "en",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-94b4ab509eedd8fe62566addf2acbeeb5cef2f5f2e49ff95288626459698d4a7"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/NoritvProvider.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "NoritvProvider",
+    "internalName": "NoritvProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "noritv.com Provider",
+    "fileSize": 24546,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "ja",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-37f13e0e736d5c5d309ec6d3acf018bf921e7583a301e7546d311c7ed7eaf85e"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/RChannelProvider.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "RChannelProvider",
+    "internalName": "RChannelProvider",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "Rakuten channel Provider",
+    "fileSize": 31592,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "ja",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-24f4eee73ff07c0ae109261557c0b7ff471f482e2a768a27b1c0a52ba309e875"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/tver.cs3",
+    "status": 1,
+    "version": 18,
+    "name": "tver",
+    "internalName": "tver",
+    "authors": [
+      "Herycp"
+    ],
+    "description": "tver provider",
+    "fileSize": 60930,
+    "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
+    "language": "ja",
+    "tvTypes": [
+      "Movie"
+    ],
+    "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+    "apiVersion": 1,
+    "fileHash": "sha256-3b7260b8bdd239923a134de475c2b62bb0518b5832f99cbe6f38c38201c4e1b5"
+  }
 ]
