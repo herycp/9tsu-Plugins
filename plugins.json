@@ -9,7 +9,7 @@
       "Herycp"
     ],
     "description": "Lorem ipsum",
-    "fileSize": 31020,
+    "fileSize": 31026,
     "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
     "language": "ja",
     "tvTypes": [
@@ -17,7 +17,7 @@
     ],
     "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
     "apiVersion": 1,
-    "fileHash": "sha256-aee2388e67a2b360797465f6ae67a921ad3f2d2de2d8d62154780e8350529f55"
+    "fileHash": "sha256-07f900043916951fc673660c5dc30907d8e291f9272da2d64e2ee96f0c882a4e"
   },
   {
     "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/9tsu.inProvider.cs3",
@@ -29,7 +29,7 @@
       "Herycp"
     ],
     "description": "9tsu.in provider",
-    "fileSize": 30158,
+    "fileSize": 30160,
     "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
     "language": "ja",
     "tvTypes": [
@@ -37,7 +37,7 @@
     ],
     "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
     "apiVersion": 1,
-    "fileHash": "sha256-caeffde60b818329d8fd20f48c342c44bd65b555232f06f8bf286fabc7e05bd4"
+    "fileHash": "sha256-5c029129cd3e45d8a94d84f7a31204f0e41e4d9532b94d2da36909934ad390b6"
   },
   {
     "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/9tsu.vipProvider.cs3",
@@ -49,7 +49,7 @@
       "Herycp"
     ],
     "description": "Lorem ipsum",
-    "fileSize": 30320,
+    "fileSize": 30321,
     "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
     "language": "ja",
     "tvTypes": [
@@ -57,7 +57,7 @@
     ],
     "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
     "apiVersion": 1,
-    "fileHash": "sha256-9a88175730187d5e592dda38d55a9ff27aa115a69ebf87a9576e449440a2a52d"
+    "fileHash": "sha256-32ac88b8c6fea7f115d28c1a8689ecfe879b26e63f44fa01027a93a653fd5131"
   },
   {
     "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/9tsufixProvider.cs3",
@@ -69,7 +69,7 @@
       "Herycp"
     ],
     "description": "9tsu.in provider",
-    "fileSize": 47238,
+    "fileSize": 47237,
     "repositoryUrl": "https://github.com/herycp/9tsu-Plugins",
     "language": "ja",
     "tvTypes": [
@@ -77,7 +77,7 @@
     ],
     "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
     "apiVersion": 1,
-    "fileHash": "sha256-c2b04fe808d40aad43e4f8bda950bd71526a3b91a4d7434a258e3f2e59c5277d"
+    "fileHash": "sha256-780187269e0eb6bb109721e7be9ba6fa01350c9e0c7fe163255fcd008281ca32"
   },
   {
     "url": "https://raw.githubusercontent.com/herycp/9tsu-Plugins/builds/abema.cs3",
